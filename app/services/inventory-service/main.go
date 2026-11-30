@@ -193,6 +193,18 @@ func handleProducts(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "invalid request body", http.StatusBadRequest)
 			return
 		}
+		// The id must be reachable at /products/{id}. An empty id has no URL, ServeMux
+		// cleans and redirects "." and "..", and a "/" makes the id more than one
+		// path segment, which is ambiguous, and a "//" in it gets cleaned.
+		p.ID, p.Name, p.SKU = strings.TrimSpace(p.ID), strings.TrimSpace(p.Name), strings.TrimSpace(p.SKU)
+		if p.ID == "" || p.Name == "" || p.SKU == "" {
+			httpError(w, "id, name and sku required", http.StatusBadRequest)
+			return
+		}
+		if p.ID == "." || p.ID == ".." || strings.Contains(p.ID, "/") {
+			httpError(w, "id must not contain / or be . or ..", http.StatusBadRequest)
+			return
+		}
 
 		_, err := db.Exec(
 			"INSERT INTO products (id, name, sku, price, stock) VALUES ($1, $2, $3, $4, $5)",
