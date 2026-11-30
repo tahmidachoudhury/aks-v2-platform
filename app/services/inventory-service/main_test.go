@@ -281,9 +281,27 @@ func TestHandleProducts(t *testing.T) {
 			},
 		},
 		{
-			name: "create duplicate", method: http.MethodPost, body: `{"id":"p1"}`, want: http.StatusConflict,
+			name: "create duplicate", method: http.MethodPost, body: `{"id":"p1","name":"Mug","sku":"MUG-1"}`, want: http.StatusConflict,
 			setup: func(mock sqlmock.Sqlmock) {
 				mock.ExpectExec(sqlText("INSERT INTO products")).WillReturnError(errors.New("duplicate key"))
+			},
+		},
+		// #142: no SQL is expected, so an INSERT would fail with 409, not 400
+		{name: "create with empty id", method: http.MethodPost, body: `{"id":"","name":"Mug","sku":"MUG-1"}`, want: http.StatusBadRequest},
+		{name: "create with empty name", method: http.MethodPost, body: `{"id":"p1","name":"","sku":"MUG-1"}`, want: http.StatusBadRequest},
+		{name: "create with empty sku", method: http.MethodPost, body: `{"id":"p1","name":"Mug"}`, want: http.StatusBadRequest},
+		{name: "create with blank name", method: http.MethodPost, body: `{"id":"p1","name":"   ","sku":"MUG-1"}`, want: http.StatusBadRequest},
+		{name: "create with blank id", method: http.MethodPost, body: `{"id":"\t","name":"Mug","sku":"MUG-1"}`, want: http.StatusBadRequest},
+		// ServeMux cleans and redirects "." and "..", so GET /products/{id} never reaches
+		// them. A "/" makes the id more than one path segment, which is ambiguous.
+		{name: "create with dot id", method: http.MethodPost, body: `{"id":".","name":"Mug","sku":"MUG-1"}`, want: http.StatusBadRequest},
+		{name: "create with dot-dot id", method: http.MethodPost, body: `{"id":"..","name":"Mug","sku":"MUG-1"}`, want: http.StatusBadRequest},
+		{name: "create with slash in id", method: http.MethodPost, body: `{"id":"a/b","name":"Mug","sku":"MUG-1"}`, want: http.StatusBadRequest},
+		{
+			name: "create trims id, name and sku", method: http.MethodPost, body: `{"id":" p1 ","name":" Mug\t","sku":"\tMUG-1 ","price":8.5,"stock":10}`, want: http.StatusCreated,
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectExec(sqlText("INSERT INTO products")).WithArgs("p1", "Mug", "MUG-1", 8.5, 10).
+					WillReturnResult(sqlmock.NewResult(1, 1))
 			},
 		},
 		{name: "wrong method", method: http.MethodDelete, want: http.StatusMethodNotAllowed},
