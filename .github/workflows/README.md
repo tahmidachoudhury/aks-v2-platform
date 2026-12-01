@@ -9,6 +9,12 @@ gets gofmt, go vet and go test, a docker build tagged with the last commit that 
 and a Trivy scan. The full report goes to code scanning under `trivy-<service>`. A fixable HIGH or
 CRITICAL finding fails the build.
 
+On main, after the gate, the build signs in to Azure as `id-gh-app` with OIDC and pushes the image
+to ACR as `<service>:<tag>`, the name the dev overlays pin. A tag already in ACR isn't pushed
+again. Each tag is then locked with `--write-enabled false`, so it can't be overwritten or deleted.
+This covers a push to main and a manual run on main. Pull requests and runs on other branches never
+sign in to Azure.
+
 A change to `app.yml`, or a manual run, builds every service. The workflow runs on every pull
 request with no paths filter, so its `app-gate` job reports on each one and can be a required
 check. Trivy is a release binary pinned by version and SHA256 in the workflow.

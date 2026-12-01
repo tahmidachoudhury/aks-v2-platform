@@ -4,7 +4,8 @@
 # Trivy scan that fails on fixable HIGH or CRITICAL findings (D7). A change to
 # this file, or a manual run, builds every service. The workflow runs on every
 # pull request with no paths filter (D6), so app-gate reports on each one and
-# the ruleset can require it. Images load into the runner and go nowhere else.
+# the ruleset can require it. Only a run on main pushes the image to ACR and
+# locks its tag (P8-04). A pull request's image never leaves the runner.
 name: app
 
 on:
@@ -105,9 +106,14 @@ jobs:
     if: needs.changes.outputs.any == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Permissions are per job, so pull request builds can mint a token too.
+    # Its subject is pull_request, which id-gh-app doesn't trust (D10). Only
+    # the read-only plan identity does, and a pull request from this repo could
+    # ask for id-token by editing this file anyway. Forks get no token.
     permissions:
       contents: read
       security-events: write # upload the Trivy SARIF to code scanning
+      id-token: write # sign in to Azure as id-gh-app, on main only
     strategy:
       fail-fast: false
       matrix:
@@ -116,6 +122,7 @@ jobs:
       SERVICE: ${{ matrix.service }}
     defaults:
       run:
+        shell: bash # pipefail, so a failing command piped into another fails
         working-directory: app/services/${{ matrix.service }}
     steps:
       # The full history, so the image tag can name the last commit that
@@ -156,6 +163,7 @@ jobs:
           rev=${HEAD_SHA:-HEAD}
           tag=$(git log -1 --format=%H "$rev" -- . | cut -c1-12)
           docker buildx build --platform linux/amd64 --load -t "$SERVICE:$tag" .
+          echo "TAG=$tag" >> "$GITHUB_ENV"
           echo "IMAGE=$SERVICE:$tag" >> "$GITHUB_ENV"
 
       # A release binary checked against the SHA256 the project publishes, not
@@ -194,6 +202,45 @@ jobs:
         with:
           sarif_file: ${{ runner.temp }}/trivy.sarif
           category: trivy-${{ matrix.service }}
+
+      # Only a push to main, or a manual run on main, signs in and pushes. A
+      # pull request or a manual run on another branch stops after the scan.
+      # id-gh-app trusts the main branch subject alone (D10). The step must not
+      # name an environment, which would change the subject.
+      - name: Sign in to Azure
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID_APP }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # Tags are immutable, as in make images (D5). A tag already in ACR is
+      # never pushed again. Listing the repositories, then the service's tags,
+      # succeeds when nothing is there, so an auth or network error fails the
+      # step rather than reading as "not there". The lock runs either way, so a
+      # re-run finishes a run that pushed but failed to lock. The registry name
+      # is a secret, so the log masks it.
+      - name: Push the image to ACR and lock the tag
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          ACR_NAME: ${{ secrets.ACR_NAME }}
+        run: |
+          [[ "$ACR_NAME" =~ ^[a-z0-9]{5,50}$ ]] || { echo "The ACR_NAME secret is not a registry name." >&2; exit 1; }
+          az acr login --name "$ACR_NAME"
+          repos=$(az acr repository list --name "$ACR_NAME" -o tsv)
+          tags=
+          if grep -qxF "$SERVICE" <<<"$repos"; then
+            tags=$(az acr repository show-tags --name "$ACR_NAME" --repository "$SERVICE" -o tsv)
+          fi
+          if grep -qxF "$TAG" <<<"$tags"; then
+            echo "$IMAGE is already in ACR, so nothing is pushed."
+          else
+            docker tag "$IMAGE" "$ACR_NAME.azurecr.io/$IMAGE"
+            docker push "$ACR_NAME.azurecr.io/$IMAGE"
+          fi
+          az acr repository update --name "$ACR_NAME" --image "$IMAGE" --write-enabled false >/dev/null
+          echo "$IMAGE is locked with write-enabled false."
 
   # The required check. It runs even when the other jobs fail or are skipped.
   # It passes when changes passed and build passed, or build was skipped
