@@ -93,6 +93,13 @@ resource "azurerm_storage_container" "state" {
   name                  = var.container_name
   storage_account_id    = azurerm_storage_account.state.id
   container_access_type = "private"
+
+  # Every root's state lives in this container. The account's own
+  # prevent_destroy doesn't cover it. Remove this line on purpose, and only
+  # at final teardown (P12-01).
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # Owner on the subscription does not grant blob data access. The backend

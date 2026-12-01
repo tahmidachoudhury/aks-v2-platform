@@ -1,8 +1,8 @@
 # .github/workflows
 
 GitHub Actions workflows for checks, image builds and scans for each Go service (`app.yml`),
-OpenTofu plan and apply, and manifest checks (`manifests.yml`). Workflows authenticate to Azure
-with OIDC federated to Entra ID, never stored secrets.
+OpenTofu plan and apply (`infra.yml`), and manifest checks (`manifests.yml`). Workflows
+authenticate to Azure with OIDC federated to Entra ID, never stored secrets.
 
 `app.yml` finds which `app/services` folders a pull request or a push to main changed. Each one
 gets gofmt, go vet and go test, a docker build tagged with the last commit that touched the folder,
@@ -38,5 +38,38 @@ and can be a required check. It also runs on a push to main that changes `k8s/`,
 kustomize, kubeconform and helm are release binaries pinned by version and SHA256. kustomize and
 helm use the versions Argo CD bundles. Each component README gives the command to run the same
 check on its own folder.
+
+`infra.yml` finds which OpenTofu roots under `infra` a pull request or a push to main changed. A
+root changes with its own folder or any module it calls. Each one gets `tofu fmt -check`,
+`tofu validate` and tflint with the azurerm ruleset, configured in `infra/.tflint.hcl`. A pull
+request also plans `persistent` and `platform` as `id-gh-infra-plan`, with
+`-lock=false -refresh=false`. It posts each plan as a comment with addresses, actions and counts
+only. GUIDs, IP addresses and names are masked. `argocd` needs a live cluster to plan, so it is
+validated only.
+
+A push to main that changes `persistent`, or a manual run on main, applies it as `id-gh-infra`
+behind two approvals in the `infra` environment. The first starts a refreshed plan, shown on its
+job page. The second starts the apply, which plans again and stops unless its actions match the
+reviewed plan. Both jobs let the runner's IP through the Key Vault firewall and remove it at the
+end. They stop first if `KEY_VAULT_ALLOWED_IP_RANGES` is empty or differs from the vault's rules.
+They also stop on any change to `module.github_oidc` or the identity group, which CI can't write.
+Apply those by hand. CI never applies `platform`. Both jobs stop if main has changed `infra` or
+`infra.yml` since the run's commit, so a re-run never applies old code.
+
+Only one review or apply runs at a time. GitHub keeps one running and one pending job, so a later
+run waits and a third replaces the pending one, which shows as cancelled. A job waiting for
+approval holds its place, so an apply left unapproved holds the queue until it is approved,
+rejected or times out. To recover from either case, start a manual run on main.
+
+The workflow runs on every pull request with no paths filter, so the `infra-gate` job reports on
+each one and can be a required check. Every value comes from a repository secret, so the public log
+masks it. The plan, review and apply jobs send their tofu output and the firewall steps' az output
+through the same filter as the comment. It masks GUIDs, long base64 and hex IDs, and IPv4
+addresses. The check job's fmt and validate output isn't filtered, since it only echoes committed
+code. Errors from azure/login itself, with their trace and correlation IDs, can't be filtered. The
+plan file never leaves the runner, so the raw plan is only available by running it locally.
+
+OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are pinned by
+version and SHA256.
 
 GitHub only runs `.yml` and `.yaml` files here, so Actions ignores this README.
