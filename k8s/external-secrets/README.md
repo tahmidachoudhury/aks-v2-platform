@@ -99,7 +99,11 @@ helm template external-secrets oci://ghcr.io/external-secrets/charts/external-se
   --set-string serviceAccount.annotations."azure\.workload\.identity/client-id"=00000000-0000-0000-0000-000000000000 \
   | kubeconform -strict -ignore-missing-schemas -summary
 
-make validate-manifests
+for d in store test; do
+  kustomize build k8s/external-secrets/$d | kubeconform -strict -summary -kubernetes-version 1.37.0 \
+    -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+    -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' -
+done
 ```
 
-kubeconform has no schema for the CustomResourceDefinitions the chart installs, so the chart check skips them. `make validate-manifests` checks the ClusterSecretStore in `store` and the ExternalSecret in `test` against the CRD catalog, so nothing there is skipped.
+kubeconform has no schema for the CustomResourceDefinitions the chart installs, so the chart check skips them. `.github/workflows/manifests.yml` checks `store` and `test` on every pull request, and the loop runs its check. It downloads the pinned schemas. CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ. The CRD catalog covers the ClusterSecretStore and the ExternalSecret, so nothing there is skipped.

@@ -411,8 +411,12 @@ Expect `Premium_ZRS` and node affinity with no single-zone term. The pod lands o
 
 ## Validate
 
+`.github/workflows/manifests.yml` checks this folder on every pull request. To run its check from the repo root (it downloads the pinned schemas; CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ):
+
 ```bash
-make validate-manifests
+kustomize build k8s/data | kubeconform -strict -summary -kubernetes-version 1.37.0 \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' -
 ```
 
-It checks `k8s/data`, `k8s/data/postgres` and `k8s/data/redis`, with every other kustomization in the repo, against the pinned Kubernetes schemas and the CRD catalog, which covers the two ExternalSecrets. CI runs the same target.
+`k8s/data` includes `postgres` and `redis`, so this covers all three. The CRD catalog covers the two ExternalSecrets, so nothing is skipped.

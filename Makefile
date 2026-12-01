@@ -38,20 +38,11 @@ TARGET_IP ?=
 SERVICES := api-gateway order-service inventory-service payment-service notification-service \
 	shipping-service dashboard-api worker scheduler
 
-# make validate-manifests checks against pinned schemas, so every run uses the
-# same ones. Bump K8S_VERSION and the kubernetes-json-schema commit by hand when
-# the cluster moves to a new minor version (kubernetes_version in
-# infra/platform), and the CRDs catalog commit when an operator upgrade brings
-# a new CRD version.
-K8S_VERSION := 1.37.0
-K8S_SCHEMAS := https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json
-CRDS_CATALOG := https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json
-
 .PHONY: help init plan persistent platform argocd kubeconfig up down \
-	restore-drill images pin-images loadtest validate-manifests
+	restore-drill images pin-images loadtest
 
 help: ## List the targets
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-19s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
 
 init: ## tofu init the persistent, platform and argocd roots
 	for root in persistent platform argocd; do \
@@ -187,50 +178,3 @@ loadtest: ## k6 load test against the public host. DURATION=5m RATE=10 TARGET_IP
 	  echo "job/loadtest failed ($${REASON:-no reason given}): some requests failed. See the summaries above." >&2; \
 	fi; \
 	exit 1
-
-# Offline but for the schema downloads: no tfvars, Azure login or cluster.
-# Builds every kustomization in Git except the Components, which build inside
-# the bases that list them, then lints and renders the argocd/apps chart with
-# its example values, and checks each output with kubeconform -strict. Every
-# check runs, then the target fails if any did: a build or render error, a
-# kustomization that renders nothing, or a schema error. kubeconform caches
-# each schema by its URL, and every URL names a commit, so the cache never goes
-# stale. CI runs this in .github/workflows/manifests.yml.
-validate-manifests: ## Check every kustomization and the argocd/apps chart with kubeconform
-	set -euo pipefail; \
-	for T in kustomize kubeconform helm; do \
-	  command -v $$T >/dev/null || { echo "$$T is not installed." >&2; exit 1; }; \
-	done; \
-	CACHE="$${TMPDIR:-/tmp}/kubeconform-cache"; \
-	mkdir -p "$$CACHE"; \
-	conform() { kubeconform -strict -summary -cache "$$CACHE" -kubernetes-version $(K8S_VERSION) \
-	  -schema-location '$(K8S_SCHEMAS)' -schema-location '$(CRDS_CATALOG)' -; }; \
-	FAILED=; COUNT=0; \
-	while IFS= read -r -d '' F; do \
-	  DIR=$$(dirname "$$F"); \
-	  if grep -Eq "^kind:[[:space:]]*(Component|\"Component\"|'Component')([[:space:]]+#.*)?[[:space:]]*$$" "$$F"; then \
-	    echo "== $$DIR: Component, built by the bases that use it"; \
-	    continue; \
-	  fi; \
-	  COUNT=$$((COUNT + 1)); \
-	  echo "== $$DIR"; \
-	  if ! OUT=$$(kustomize build "$$DIR"); then \
-	    FAILED="$$FAILED $$DIR"; \
-	  elif [[ -z "$$OUT" ]]; then \
-	    echo "$$DIR renders no resources." >&2; FAILED="$$FAILED $$DIR"; \
-	  elif ! conform <<<"$$OUT"; then \
-	    FAILED="$$FAILED $$DIR"; \
-	  fi; \
-	done < <(git ls-files -z -- ':(glob)**/kustomization.yaml' ':(glob)**/kustomization.yml' ':(glob)**/Kustomization'); \
-	[[ $$COUNT -gt 0 ]] || { echo "No kustomization found, other than Components." >&2; FAILED="$$FAILED (no-kustomization)"; }; \
-	echo "== argocd/apps"; \
-	if ! helm lint --strict argocd/apps -f argocd/apps/values.example.yaml \
-	  || ! OUT=$$(helm template root argocd/apps -n argocd -f argocd/apps/values.example.yaml); then \
-	  FAILED="$$FAILED argocd/apps"; \
-	elif [[ -z "$$OUT" ]]; then \
-	  echo "argocd/apps renders no resources." >&2; FAILED="$$FAILED argocd/apps"; \
-	elif ! conform <<<"$$OUT"; then \
-	  FAILED="$$FAILED argocd/apps"; \
-	fi; \
-	[[ -z "$$FAILED" ]] || { echo "Failed:$$FAILED" >&2; exit 1; }; \
-	echo "All manifests are valid."

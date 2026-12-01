@@ -107,7 +107,9 @@ This test uses one of the test host's five production certificates for the week.
 export HELM_REPOSITORY_CONFIG="$PWD/.helm/repositories.yaml" HELM_REPOSITORY_CACHE="$PWD/.helm/cache"
 helm template cert-manager cert-manager --kube-context aks-v2-platform --repo https://charts.jetstack.io --version v1.21.3 \
   -n platform -f k8s/cert-manager/values.yaml | kubeconform -strict -ignore-missing-schemas -summary
-make validate-manifests
+kustomize build k8s/cert-manager | kubeconform -strict -summary -kubernetes-version 1.37.0 \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' -
 ```
 
-`make validate-manifests` checks the ClusterIssuers in this folder, with every other kustomization in the repo, against the pinned Kubernetes schemas and CRD catalog.
+`.github/workflows/manifests.yml` checks the ClusterIssuers in this folder on every pull request, and the last command runs its check. It downloads the pinned schemas. CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ.

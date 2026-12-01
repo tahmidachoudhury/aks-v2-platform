@@ -660,7 +660,7 @@ The drain skips Postgres and Redis. Their budgets are `maxUnavailable: 0` ([data
 
 ## Validate
 
-Run offline, from the repo root. Each overlay builds with its placeholders, which are valid values for the schema checks:
+Run from the repo root. Each overlay builds with its placeholders, which are valid values for the schema checks. `.github/workflows/manifests.yml` checks each base and dev overlay on every pull request, and criterion 1 below runs the same check on the overlays. It downloads the pinned schemas. CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ:
 
 ```bash
 TMP=$(mktemp -d)
@@ -669,10 +669,12 @@ for svc in api-gateway order-service inventory-service payment-service notificat
   kustomize build k8s/apps/$svc/overlays/dev; echo ---
 done > "$TMP/dev.yaml"
 
-# Criterion 1: valid manifests. The target checks each base and dev overlay, with
-# every other kustomization, against the pinned schemas. The CRD catalog covers
-# ExternalSecret, ScaledObject and TriggerAuthentication, so nothing is skipped.
-make validate-manifests
+# Criterion 1: valid manifests. The CRD catalog covers ExternalSecret, ScaledObject and
+# TriggerAuthentication, so nothing is skipped.
+kubeconform -strict -summary -kubernetes-version 1.37.0 \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+  "$TMP/dev.yaml"
 
 # Criteria 1 and 2: one line per workload. Every column after the name must read
 # true 65532 RuntimeDefault true false ALL 40m 3
@@ -712,4 +714,4 @@ yq -N -r 'select(.kind == "ConfigMap" and .metadata.name == "api-gateway*") | .d
 rm -rf "$TMP"
 ```
 
-Expect `Skipped: 0` on every summary line and `All manifests are valid.`, then the rows each comment describes, and `10.244.0.0/16`.
+Expect `Valid: 73, Invalid: 0, Errors: 0, Skipped: 0`, then the rows each comment describes, and `10.244.0.0/16`.

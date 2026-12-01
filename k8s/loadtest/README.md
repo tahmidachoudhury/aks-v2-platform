@@ -65,9 +65,13 @@ To stop a run early: `kubectl --context aks-v2-platform -n default delete job lo
 
 ## Validate
 
+`.github/workflows/manifests.yml` checks this folder on every pull request. The first command runs its check from the repo root (it downloads the pinned schemas; CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ):
+
 ```bash
-make validate-manifests
+kustomize build k8s/loadtest | kubeconform -strict -summary -kubernetes-version 1.37.0 \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' -
 node --input-type=module --check < k8s/loadtest/script.js
 ```
 
-`make validate-manifests` checks this kustomization, with every other in the repo, against the pinned Kubernetes schemas. `node --check` only parses the script. k6 runs it.
+`node --check` only parses the script. k6 runs it.
