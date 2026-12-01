@@ -6,15 +6,15 @@
 
 | Service                                       | Language | Port               | Tables                                                             | Publishes                                                 | Consumes                | Calls                            |
 | --------------------------------------------- | -------- | ------------------ | ------------------------------------------------------------------ | --------------------------------------------------------- | ----------------------- | -------------------------------- |
-| [order-service](#order-service)               | Go 1.22  | 8081               | `orders`, `order_events`                                           | `order.created`, `order.status_changed`                   | none                    | none                             |
-| [api-gateway](#api-gateway)                   | Go 1.22  | 8080               | none                                                               | none                                                      | none                    | Proxies to the six HTTP services |
-| [inventory-service](#inventory-service)       | Go 1.22  | 8082               | `products`, `reservations`                                         | none                                                      | none                    | none                             |
-| [payment-service](#payment-service)           | Go 1.22  | 8083               | `payments`, `ledger_entries`                                       | `payment.completed`, `payment.failed`, `payment.refunded` | none                    | none                             |
-| [notification-service](#notification-service) | Go 1.22  | 8084               | `notifications`, `notification_templates`                          | none                                                      | none                    | none                             |
-| [shipping-service](#shipping-service)         | Go 1.22  | 8085               | `shipments`, `tracking_events`                                     | `shipment.created`, `shipment.<status>`                   | none                    | none                             |
-| [worker](#worker)                             | Go 1.22  | 8090 (health only) | none                                                               | none                                                      | 6 event types, log only | none (5 services stubbed)        |
-| [scheduler](#scheduler)                       | Go 1.22  | 8091 (health only) | none (writes `order_events`, `products`, `reservations`)           | none                                                      | none                    | order-service, inventory-service |
-| [dashboard-api](#dashboard-api)               | Go 1.22  | 8086               | none (reads `orders`, `payments`, `products`, `shipments`)         | none                                                      | none                    | none                             |
+| [order-service](#order-service)               | Go 1.27  | 8081               | `orders`, `order_events`                                           | `order.created`, `order.status_changed`                   | none                    | none                             |
+| [api-gateway](#api-gateway)                   | Go 1.27  | 8080               | none                                                               | none                                                      | none                    | Proxies to the six HTTP services |
+| [inventory-service](#inventory-service)       | Go 1.27  | 8082               | `products`, `reservations`                                         | none                                                      | none                    | none                             |
+| [payment-service](#payment-service)           | Go 1.27  | 8083               | `payments`, `ledger_entries`                                       | `payment.completed`, `payment.failed`, `payment.refunded` | none                    | none                             |
+| [notification-service](#notification-service) | Go 1.27  | 8084               | `notifications`, `notification_templates`                          | none                                                      | none                    | none                             |
+| [shipping-service](#shipping-service)         | Go 1.27  | 8085               | `shipments`, `tracking_events`                                     | `shipment.created`, `shipment.<status>`                   | none                    | none                             |
+| [worker](#worker)                             | Go 1.27  | 8090 (health only) | none                                                               | none                                                      | 6 event types, log only | none (5 services stubbed)        |
+| [scheduler](#scheduler)                       | Go 1.27  | 8091 (health only) | none (writes `order_events`, `products`, `reservations`)           | none                                                      | none                    | order-service, inventory-service |
+| [dashboard-api](#dashboard-api)               | Go 1.27  | 8086               | none (reads `orders`, `payments`, `products`, `shipments`)         | none                                                      | none                    | none                             |
 
 Seven services connect to one Postgres database, `orders`, as one user, `app`. Only api-gateway and worker have no database.
 
@@ -121,7 +121,7 @@ Order lifecycle and the status state machine.
 
 |               |                                                                                 |
 | ------------- | ------------------------------------------------------------------------------- |
-| **Language**  | Go 1.22, `lib/pq`, `azservicebus`, `azidentity`                                 |
+| **Language**  | Go 1.27, `lib/pq`, `azservicebus`, `azidentity`                                 |
 | **Port**      | `PORT`, default `8081`                                                          |
 | **Health**    | `/livez` always 200. `/healthz` pings Postgres, 503 if it fails. Its `servicebus` field is `ok`, `degraded` (the last sender link check failed) or `disabled` (Service Bus not configured), and Service Bus never fails it |
 | **Called by** | api-gateway (proxies `/api/orders`), scheduler (`PUT /status`), worker (intends to `PUT /status`, stubbed) |
@@ -165,7 +165,7 @@ Public entry point. Issues JWTs, rate limits and proxies to the backend services
 
 |               |                                                                                                    |
 | ------------- | -------------------------------------------------------------------------------------------------- |
-| **Language**  | Go 1.22, `go-redis/v8`, `golang-jwt/v5`                                                            |
+| **Language**  | Go 1.27, `go-redis/v8`, `golang-jwt/v5`                                                            |
 | **Port**      | `PORT`, default `8080`                                                                             |
 | **Health**    | `/livez` always 200. `/healthz` returns 200 `ok` until SIGTERM. Its `redis` field is `ok`, `degraded` (rate limiting is off) or `disabled` (no `REDIS_URL`), and Redis never fails it. A failed Redis ping at startup leaves `degraded` until restart. The ping is bounded at 300ms and skipped while shutting down. It does not check the upstreams |
 | **Called by** | none. Clients and the dashboard UI call it                                                         |
@@ -211,7 +211,7 @@ Product catalogue and stock reservations.
 
 |               |                                                                                                       |
 | ------------- | ----------------------------------------------------------------------------------------------------- |
-| **Language**  | Go 1.22, `lib/pq`                                                                                     |
+| **Language**  | Go 1.27, `lib/pq`                                                                                     |
 | **Port**      | `PORT`, default `8082`                                                                                |
 | **Health**    | `/livez` always 200. `/healthz` pings Postgres, 503 if it fails                                       |
 | **Called by** | api-gateway (proxies `/api/inventory`), scheduler (`POST /release`), worker (intends `POST /reserve` and `POST /release`, stubbed) |
@@ -253,7 +253,7 @@ Simulated charges and refunds, with a double-entry ledger.
 
 |               |                                                                                                                                       |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| **Language**  | Go 1.22, `lib/pq`, `azservicebus`, `azidentity`                                                                                       |
+| **Language**  | Go 1.27, `lib/pq`, `azservicebus`, `azidentity`                                                                                       |
 | **Port**      | `PORT`, default `8083`                                                                                                                |
 | **Health**    | `/livez` always 200. `/healthz` pings Postgres, 503 if it fails. Its `servicebus` field is `ok`, `degraded` (the last sender link check failed) or `disabled` (Service Bus not configured), and Service Bus never fails it |
 | **Called by** | api-gateway (proxies `/api/payments`), worker (intends `POST /charge` and `POST /refund`, stubbed), scheduler (comment only, no code) |
@@ -298,7 +298,7 @@ Simulated email and SMS sends from stored templates.
 
 |               |                                                                                                                       |
 | ------------- | --------------------------------------------------------------------------------------------------------------------- |
-| **Language**  | Go 1.22, `lib/pq`                                                                                                     |
+| **Language**  | Go 1.27, `lib/pq`                                                                                                     |
 | **Port**      | `PORT`, default `8084`                                                                                                |
 | **Health**    | `/livez` always 200. `/healthz` pings Postgres, 503 if it fails                                                       |
 | **Called by** | api-gateway (proxies `/api/notifications`), worker (intends `POST /send`, stubbed), scheduler (comment only, no code) |
@@ -337,7 +337,7 @@ Shipments, tracking and carrier status webhooks.
 
 |               |                                                                                                                         |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| **Language**  | Go 1.22, `lib/pq`, `azservicebus`, `azidentity`                                                                         |
+| **Language**  | Go 1.27, `lib/pq`, `azservicebus`, `azidentity`                                                                         |
 | **Port**      | `PORT`, default `8085`                                                                                                  |
 | **Health**    | `/livez` always 200. `/healthz` pings Postgres, 503 if it fails. Its `servicebus` field is `ok`, `degraded` (the last sender link check failed) or `disabled` (Service Bus not configured), and Service Bus never fails it |
 | **Called by** | api-gateway (proxies `/api/shipping`, with `/api/shipping/webhook` public), worker (intends `POST /shipments`, stubbed) |
@@ -383,7 +383,7 @@ Event consumer meant to drive the order flow across services. It receives from S
 
 |               |                                                                                      |
 | ------------- | ------------------------------------------------------------------------------------ |
-| **Language**  | Go 1.22, `azservicebus`, `azidentity`                                                |
+| **Language**  | Go 1.27, `azservicebus`, `azidentity`                                                |
 | **Port**      | No `PORT`. Health server on `HEALTH_PORT`, default `8090`. Compose publishes no port |
 | **Health**    | `/livez` always 200. `/healthz` returns 503 while the last receiver link check failed |
 | **Called by** | none                                                                                 |
@@ -422,7 +422,7 @@ Timed background jobs that work directly on other services' tables.
 
 |               |                                                                                      |
 | ------------- | ------------------------------------------------------------------------------------ |
-| **Language**  | Go 1.22, `lib/pq`                                                                    |
+| **Language**  | Go 1.27, `lib/pq`                                                                    |
 | **Port**      | No `PORT`. Health server on `HEALTH_PORT`, default `8091`. Compose publishes no port |
 | **Health**    | `/livez` always 200. `/healthz` pings Postgres, 503 if it fails                      |
 | **Called by** | none                                                                                 |
@@ -466,7 +466,7 @@ Admin dashboard UI and read-only analytics over the shared database.
 
 |               |                                                                                                          |
 | ------------- | -------------------------------------------------------------------------------------------------------- |
-| **Language**  | Go 1.22, `lib/pq`. The UI is embedded from `static/`                                                     |
+| **Language**  | Go 1.27, `lib/pq`. The UI is embedded from `static/`                                                     |
 | **Port**      | `PORT`, default `8086`                                                                                   |
 | **Health**    | `/livez` always 200. `/healthz` and `/dashboard/healthz` ping Postgres, 503 if it fails                  |
 | **Called by** | api-gateway (proxies `/api/dashboard/*` to `/dashboard/*`, and `/` for the UI page) |
