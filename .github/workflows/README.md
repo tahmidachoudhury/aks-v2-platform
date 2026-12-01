@@ -9,7 +9,7 @@ gets gofmt, go vet and go test, a docker build tagged with the last commit that 
 and a Trivy scan. The full report goes to code scanning under `trivy-<service>`. A fixable HIGH or
 CRITICAL finding fails the build.
 
-On main, once every build passes, the `push` job pushes each scanned image to ACR as
+On main, once a service's build passes, the `push` job pushes its scanned image to ACR as
 `<service>:<tag>`, the name the dev overlays pin. This covers a push to main and a manual run on
 main. It signs in to Azure as `id-gh-app` with OIDC. It is the only job that can get a token, so go
 test never holds one. Pull requests and runs on other branches never sign in.
