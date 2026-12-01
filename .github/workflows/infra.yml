@@ -1,0 +1,575 @@
+# Checks, plans and applies the OpenTofu roots under infra (P8-01). The
+# changes job maps each root to its own folder and the modules it calls, and
+# the jobs below run only for the roots that changed. Every changed root gets
+# tofu fmt, tofu validate and tflint. A pull request plans persistent and
+# platform as id-gh-infra-plan with -lock=false and -refresh=false, and posts
+# addresses, actions and counts as a comment (D1, D2). Argocd needs a live
+# cluster to plan, so it gets validate only. A push to main applies persistent
+# only, through two approvals in the infra environment: a refreshed plan
+# first, then an apply that refuses to run unless its actions match that plan
+# (D3). Platform has no CI apply: see infra/modules/github-oidc/README.md.
+#
+# Actions logs are public on this repo. Every value comes from a repository
+# secret, one per value (D9), so the log masks it, and each entry of the JSON
+# list secrets is masked on its own too. The plan file never leaves the runner.
+name: infra
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer commit on a pull request cancels the older run. Each push to main
+# gets a group of its own, keyed by the commit, so no run on main is ever
+# cancelled, running or waiting for approval.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Without shell: bash, run steps get bash -e with no pipefail, so a failing
+# command piped into another would pass.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      roots: ${{ steps.diff.outputs.roots }}
+      plans: ${{ steps.diff.outputs.plans }}
+      persistent: ${{ steps.diff.outputs.persistent }}
+      any: ${{ steps.diff.outputs.any }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The commit range is worked out as in app.yml: a pull request diffs its
+      # head against the merge base, a push diffs before..after, and with no
+      # range to trust every root counts as changed. A root changes when a file
+      # changes in its folder or in a module it calls, read from the
+      # source = "../modules/<name>" lines in its .tf files. A change to this
+      # file or to infra/.tflint.hcl changes every root, and so does a manual
+      # run.
+      - name: List the roots that changed
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          all=$(for dir in infra/*/; do
+            name=$(basename "$dir")
+            if [ "$name" != modules ]; then printf '%s\n' "$name"; fi
+          done)
+          range=
+          case "$EVENT" in
+            pull_request)
+              range="$BASE_SHA...$HEAD_SHA" ;;
+            push)
+              if [[ ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                range="$BEFORE..$AFTER"
+              fi ;;
+          esac
+
+          if [ -z "$range" ]; then
+            echo "No commit range for this $EVENT, so every root counts as changed."
+            changed=$all
+          else
+            files=$(git -c core.quotePath=false diff --name-only --no-renames "$range")
+            if grep -qxF -e .github/workflows/infra.yml -e infra/.tflint.hcl <<<"$files"; then
+              echo "infra.yml or infra/.tflint.hcl changed in $range, so every root counts as changed."
+              changed=$all
+            else
+              changed=$(while IFS= read -r root; do
+                prefixes=$(printf 'infra/%s/\n' "$root"
+                  grep -ho 'source *= *"\.\./modules/[^"/]*' "infra/$root"/*.tf \
+                    | sed 's|.*"\.\./|infra/|; s|$|/|' || true)
+                while IFS= read -r prefix; do
+                  if awk -v p="$prefix" 'index($0, p) == 1 { found = 1 } END { exit !found }' <<<"$files"; then
+                    printf '%s\n' "$root"
+                    break
+                  fi
+                done <<<"$prefixes"
+              done <<<"$all")
+            fi
+          fi
+
+          roots=$(while IFS= read -r root; do
+            if [ -n "$root" ]; then printf '%s\n' "$root"; fi
+          done <<<"$changed" | jq -Rnc '[inputs]')
+          plans=$(jq -c 'map(select(. == "persistent" or . == "platform"))' <<<"$roots")
+          echo "Roots changed: $roots"
+          {
+            echo "roots=$roots"
+            echo "plans=$plans"
+            echo "persistent=$(jq 'index("persistent") != null' <<<"$roots")"
+            echo "any=$(jq 'length > 0' <<<"$roots")"
+          } >> "$GITHUB_OUTPUT"
+
+  check:
+    name: check (${{ matrix.root }})
+    needs: changes
+    if: needs.changes.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJSON(needs.changes.outputs.roots) }}
+    env:
+      ROOT: ${{ matrix.root }}
+      # Release binaries, checked against the SHA256 each project publishes, as
+      # for Trivy (D8). Bump a version and its checksum together, and the
+      # ruleset version in infra/.tflint.hcl with TFLINT_AZURERM_VERSION.
+      TFLINT_VERSION: v0.66.0
+      TFLINT_SHA256: 22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e
+      TFLINT_AZURERM_VERSION: 0.33.0
+      TFLINT_AZURERM_SHA256: cd372389bd9ef17096ed7a9fbd856c0122521df141301685e974b269322819a8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The same OpenTofu in every job. The action checks the zip against the
+      # SHA256 given here. No wrapper, so tofu's output and exit code reach the
+      # step unchanged.
+      - &setup-tofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.9
+          checksums: bc44eb6b06446ba83bd4072114891987f590f66cca712737a7f1147c50c539ce
+          tofu_wrapper: false
+          github_token: ${{ github.token }}
+
+      # The ruleset goes where tflint looks for the version infra/.tflint.hcl
+      # names, so tflint --init, which downloads it unchecked, never runs.
+      - name: Install tflint and the azurerm ruleset
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -sSfL --retry 3 -o tflint.zip "https://github.com/terraform-linters/tflint/releases/download/${TFLINT_VERSION}/tflint_linux_amd64.zip"
+          curl -sSfL --retry 3 -o azurerm.zip "https://github.com/terraform-linters/tflint-ruleset-azurerm/releases/download/v${TFLINT_AZURERM_VERSION}/tflint-ruleset-azurerm_linux_amd64.zip"
+          printf '%s  %s\n' \
+            "$TFLINT_SHA256" tflint.zip \
+            "$TFLINT_AZURERM_SHA256" azurerm.zip | sha256sum -c -
+          plugins="$PWD/tflint-plugins"
+          mkdir -p bin "$plugins/github.com/terraform-linters/tflint-ruleset-azurerm/$TFLINT_AZURERM_VERSION"
+          unzip -q tflint.zip -d bin
+          unzip -q azurerm.zip -d "$plugins/github.com/terraform-linters/tflint-ruleset-azurerm/$TFLINT_AZURERM_VERSION"
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+          echo "TFLINT_PLUGIN_DIR=$plugins" >> "$GITHUB_ENV"
+          bin/tflint --version
+
+      # The root and every module it calls.
+      - name: tofu fmt
+        run: |
+          modules=$(grep -ho 'source *= *"\.\./modules/[^"/]*' "infra/$ROOT"/*.tf \
+            | sed 's|.*"\.\./|infra/|' | sort -u || true)
+          # shellcheck disable=SC2086 # module paths have no spaces
+          tofu fmt -check -diff -recursive "infra/$ROOT" $modules
+
+      # No backend, so validate needs no Azure access.
+      - name: tofu validate
+        if: ${{ !cancelled() }}
+        run: |
+          tofu -chdir="infra/$ROOT" init -backend=false -input=false
+          tofu -chdir="infra/$ROOT" validate
+
+      # Runs even when fmt or validate failed, so one run reports every
+      # problem. call_module_type = "local" lints the modules the root calls.
+      - name: tflint
+        if: ${{ !cancelled() }}
+        run: tflint --chdir="infra/$ROOT" --config="$GITHUB_WORKSPACE/infra/.tflint.hcl"
+
+  # Pull requests only. id-gh-infra-plan trusts the pull_request subject and
+  # holds Reader and Storage Blob Data Reader, so the plan takes no lease and
+  # refreshes nothing: it compares the code with state, not with Azure (D1).
+  # A fork gets no OIDC token or secrets, so its plan fails and so does the
+  # gate.
+  plan:
+    name: plan (${{ matrix.root }})
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.plans != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # sign in to Azure with OIDC
+      pull-requests: write # post the plan comment
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJSON(needs.changes.outputs.plans) }}
+    # Shared by every job that runs tofu against Azure. ROOT falls back to
+    # persistent in the main jobs, which have no matrix. The provider and the
+    # backend sign in with OIDC themselves, so tokens never go stale mid-run.
+    # A pull request uses the plan identity, anything else the infra one.
+    env: &tofu-env
+      ROOT: ${{ matrix.root || 'persistent' }}
+      TF_IN_AUTOMATION: "1"
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ github.event_name == 'pull_request' && secrets.AZURE_CLIENT_ID_INFRA_PLAN || secrets.AZURE_CLIENT_ID_INFRA }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_acr_name: ${{ secrets.ACR_NAME }}
+      TF_VAR_key_vault_name: ${{ secrets.KEY_VAULT_NAME }}
+      TF_VAR_state_storage_account_name: ${{ secrets.TFSTATE_STORAGE_ACCOUNT }}
+      TF_VAR_servicebus_namespace_name: ${{ secrets.SERVICEBUS_NAMESPACE_NAME }}
+      TF_VAR_operator_object_ids: ${{ secrets.OPERATOR_OBJECT_IDS }}
+      # Set as TF_VAR_key_vault_allowed_ip_ranges by the masking step, and
+      # again with the runner's IP added before a main plan or apply.
+      KEY_VAULT_ALLOWED_IP_RANGES: ${{ secrets.KEY_VAULT_ALLOWED_IP_RANGES }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - *setup-tofu
+
+      # GitHub masks a secret as a whole string, so an operator's object ID
+      # inside the JSON list would show in an address such as
+      # secrets_officer["<id>"]. Each entry is masked on its own, an IP range
+      # with and without its /32. jq also fails here on a list that isn't JSON.
+      - &mask
+        name: Mask each operator ID and IP range
+        run: |
+          entries=$(jq -r '.[]' <<<"$TF_VAR_operator_object_ids"; jq -r '.[]' <<<"$KEY_VAULT_ALLOWED_IP_RANGES")
+          while IFS= read -r entry; do
+            if [ -n "$entry" ]; then
+              echo "::add-mask::$entry"
+              echo "::add-mask::${entry%/32}"
+            fi
+          done <<<"$entries"
+          echo "TF_VAR_key_vault_allowed_ip_ranges=$KEY_VAULT_ALLOWED_IP_RANGES" >> "$GITHUB_ENV"
+
+      # infra/backend.hcl is gitignored, so its values come from secrets here.
+      - &init
+        name: tofu init
+        run: |
+          tofu -chdir="infra/$ROOT" init -input=false \
+            -backend-config="subscription_id=$ARM_SUBSCRIPTION_ID" \
+            -backend-config="resource_group_name=rg-aks-v2-tfstate" \
+            -backend-config="storage_account_name=$TF_VAR_state_storage_account_name" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="use_oidc=true"
+
+      - name: tofu plan
+        id: plan
+        run: tofu -chdir="infra/$ROOT" plan -input=false -lock=false -refresh=false -out="$RUNNER_TEMP/plan.tfplan"
+
+      # Writes the summary for the comment and the job page. See below.
+      - &summarise
+        name: Summarise the plan
+        id: summary
+        run: |
+          tofu -chdir="infra/$ROOT" show -json "$RUNNER_TEMP/plan.tfplan" > "$RUNNER_TEMP/plan.json"
+
+          # One line per resource that changes, sorted: its action, then its
+          # address. The main jobs compare these lines by their hash.
+          jq -r '.resource_changes[]? | select(.change.actions != ["no-op"])
+            | "\(.change.actions | if length > 1 then "replace" else .[0] end) \(.address)"' \
+            "$RUNNER_TEMP/plan.json" | LC_ALL=C sort > "$RUNNER_TEMP/changes.txt"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/changes.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          counts=$(jq -r '[.resource_changes[]?.change.actions]
+            | "\(map(select(index("create"))) | length) to add, \(map(select(. == ["update"])) | length) to change, \(map(select(index("delete"))) | length) to destroy"' \
+            "$RUNNER_TEMP/plan.json")
+
+          # CI has no write role on its own identities or their group, so a
+          # change there has to be applied by hand.
+          awk '$1 != "read" && ($2 ~ /^module\.github_oidc\./ || $2 == "azurerm_resource_group.identity")' \
+            "$RUNNER_TEMP/changes.txt" > "$RUNNER_TEMP/forbidden.txt"
+
+          # Every GUID, IPv4 address or range, and secret value is replaced
+          # before anything leaves the log, then the output is checked again.
+          guid='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+          ipv4='([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?'
+          export MASK_VALUES
+          MASK_VALUES=$(printf '%s\n' "$TF_VAR_acr_name" "$TF_VAR_key_vault_name" \
+            "$TF_VAR_state_storage_account_name" "$TF_VAR_servicebus_namespace_name")
+          mask() {
+            sed -E "s#$guid#<guid>#g; s#$ipv4#<ipv4>#g" | perl -pe '
+              BEGIN { @values = grep { length } split /\n/, $ENV{MASK_VALUES} }
+              for my $v (@values) { s/\Q$v\E/***/g }'
+          }
+
+          {
+            echo "<!-- infra-plan:$ROOT -->"
+            echo "#### plan ($ROOT)"
+            echo
+            if [ -s "$RUNNER_TEMP/changes.txt" ]; then
+              echo "Plan: $counts, on commit \`${SHA:0:12}\`."
+              echo
+              echo "| Action | Address |"
+              echo "| --- | --- |"
+              mask < "$RUNNER_TEMP/changes.txt" | while read -r action address; do
+                echo "| $action | \`$address\` |"
+              done
+            else
+              echo "No changes, on commit \`${SHA:0:12}\`."
+            fi
+            if [ -s "$RUNNER_TEMP/forbidden.txt" ]; then
+              echo
+              echo "**This touches module.github_oidc or the identity group, which CI can't"
+              echo "write. Apply persistent by hand before this reaches main.**"
+            fi
+            echo
+            echo "Addresses, actions and counts only, with IDs, IP addresses and names masked."
+            echo "The full plan is in the [run log]($RUN_URL)."
+          } > "$RUNNER_TEMP/summary.md"
+          if grep -Eq "$guid|$ipv4" "$RUNNER_TEMP/summary.md"; then
+            echo "The summary still holds a GUID or an IP address."
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "forbidden=$([ -s "$RUNNER_TEMP/forbidden.txt" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      # One comment per root, edited in place on each push. A failed plan
+      # replaces it with a note, so an old plan never stands for new code.
+      - name: Post the plan comment
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SUMMARY_OUTCOME: ${{ steps.summary.outcome }}
+        run: |
+          body="$RUNNER_TEMP/summary.md"
+          if [ "$SUMMARY_OUTCOME" != success ]; then
+            body="$RUNNER_TEMP/failed.md"
+            printf '<!-- infra-plan:%s -->\n#### plan (%s)\n\nThe plan failed on commit `%s`. See the [run log](%s).\n' \
+              "$ROOT" "$ROOT" "${SHA:0:12}" "$RUN_URL" > "$body"
+          fi
+          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"<!-- infra-plan:$ROOT -->\"))) | .id" \
+            | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$body" --silent
+          else
+            gh api "repos/$REPO/issues/$PR/comments" -F "body=@$body" --silent
+          fi
+
+  # Main only, and persistent only. The first infra approval starts this job:
+  # it refreshes in full as id-gh-infra and puts the plan on the job page.
+  # Read it there before approving the apply.
+  review:
+    name: plan (persistent, refreshed)
+    needs: [changes, check]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.changes.outputs.persistent == 'true'
+    runs-on: ubuntu-latest
+    environment: infra
+    # Up to 15 minutes of it waiting for the Key Vault firewall.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # sign in to Azure with OIDC
+    outputs:
+      digest: ${{ steps.summary.outputs.digest }}
+    env: *tofu-env
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - *setup-tofu
+      - *mask
+
+      # The az CLI is only for the Key Vault firewall. tofu signs in itself.
+      - &login
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID_INFRA }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # A refresh reads the vault's secrets, and the firewall lets in only the
+      # operators. So the runner's IP goes in for the run, and the apply keeps
+      # the operators' ranges from the secret beside it. The rule is read back
+      # so tofu gets the exact form Azure stores, and the plan shows no change
+      # to the firewall. See "Private endpoints" in
+      # docs/architecture-decisions.md.
+      - &firewall-add
+        name: Let the runner through the Key Vault firewall
+        run: |
+          ip=$(curl -sSf --retry 3 https://api.ipify.org)
+          if [[ ! "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+            echo "Couldn't read the runner's public IPv4 address."
+            exit 1
+          fi
+          echo "::add-mask::$ip"
+          rules() {
+            az keyvault show --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
+              --query 'properties.networkAcls.ipRules[].value || `[]`' -o json
+          }
+          before=$(rules)
+          echo "Key Vault IP rules before the run: $(jq length <<<"$before")"
+          echo "RUNNER_IP=$ip" >> "$GITHUB_ENV"
+          # A rule that was already there, for whatever reason, stays at the end.
+          if ! jq -e --arg ip "$ip" 'any(. == $ip or . == "\($ip)/32")' <<<"$before" >/dev/null; then
+            echo "RUNNER_RULE_ADDED=true" >> "$GITHUB_ENV"
+            az keyvault network-rule add --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
+              --ip-address "$ip/32" --only-show-errors -o none
+          fi
+          rule=$(rules | jq -r --arg ip "$ip" 'map(select(. == $ip or . == "\($ip)/32")) | first // empty')
+          if [ -z "$rule" ]; then
+            echo "The runner's rule isn't on the vault."
+            exit 1
+          fi
+          ranges=$(jq -c --arg rule "$rule" '. + [$rule] | unique' <<<"$KEY_VAULT_ALLOWED_IP_RANGES")
+          echo "TF_VAR_key_vault_allowed_ip_ranges=$ranges" >> "$GITHUB_ENV"
+
+      # Microsoft gives up to 15 minutes for a firewall change to take effect.
+      # Listing the secrets proves the runner reaches the data plane. It prints
+      # a count, never names.
+      - &firewall-wait
+        name: Wait for the vault to let the runner in
+        run: |
+          for attempt in $(seq 1 60); do
+            if count=$(az keyvault secret list --vault-name "$TF_VAR_key_vault_name" \
+              --query 'length(@)' -o tsv --only-show-errors 2>"$RUNNER_TEMP/kv.err"); then
+              echo "The vault answered on attempt $attempt and lists $count secrets."
+              exit 0
+            fi
+            echo "Attempt $attempt: $(head -n 1 "$RUNNER_TEMP/kv.err")"
+            sleep 15
+          done
+          echo "The vault still refuses the runner after 15 minutes."
+          exit 1
+
+      - *init
+
+      - name: tofu plan
+        run: tofu -chdir="infra/$ROOT" plan -input=false -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan"
+
+      - *summarise
+
+      - &guard
+        name: Check CI can apply this
+        env:
+          FORBIDDEN: ${{ steps.summary.outputs.forbidden }}
+        run: |
+          if [ "$FORBIDDEN" != false ]; then
+            echo "The plan changes module.github_oidc or azurerm_resource_group.identity, which"
+            echo "id-gh-infra can't write. Apply persistent by hand, then re-run this workflow."
+            exit 1
+          fi
+
+      # Runs whatever happened above, so the runner's rule never outlives the
+      # job. The vault is left with the rules it had before.
+      - &firewall-remove
+        name: Remove the runner from the Key Vault firewall
+        if: always() && env.RUNNER_RULE_ADDED == 'true'
+        run: |
+          az keyvault network-rule remove --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
+            --ip-address "$RUNNER_IP/32" --only-show-errors -o none
+          echo "Key Vault IP rules after the run: $(az keyvault show --subscription "$ARM_SUBSCRIPTION_ID" \
+            -n "$TF_VAR_key_vault_name" --query 'length(properties.networkAcls.ipRules || `[]`)' -o tsv)"
+
+  # The second infra approval starts this job. It plans again on its own runner
+  # and applies that plan only if its actions match the reviewed plan's, so
+  # nothing changed between the review and the apply goes through unseen.
+  apply:
+    name: apply (persistent)
+    needs: [changes, review]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.changes.outputs.persistent == 'true'
+    runs-on: ubuntu-latest
+    environment: infra
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # sign in to Azure with OIDC
+    env: *tofu-env
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - *setup-tofu
+      - *mask
+      - *login
+      - *firewall-add
+      - *firewall-wait
+      - *init
+
+      - name: tofu plan
+        run: tofu -chdir="infra/$ROOT" plan -input=false -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan"
+
+      - *summarise
+      - *guard
+
+      - name: Check the plan matches the reviewed one
+        env:
+          REVIEWED: ${{ needs.review.outputs.digest }}
+          DIGEST: ${{ steps.summary.outputs.digest }}
+        run: |
+          if [ -z "$REVIEWED" ] || [ "$DIGEST" != "$REVIEWED" ]; then
+            echo "This plan's actions differ from the reviewed plan's. Compare the two job"
+            echo "summaries, then re-run the workflow to review the new plan."
+            exit 1
+          fi
+          echo "The actions match the reviewed plan."
+
+      - name: tofu apply
+        run: tofu -chdir="infra/$ROOT" apply -input=false -lock-timeout=5m "$RUNNER_TEMP/plan.tfplan"
+
+      - *firewall-remove
+
+  # The required check (D6). It runs even when the other jobs fail or are
+  # skipped, and each job must have passed when it had work to do and been
+  # skipped when it hadn't.
+  infra-gate:
+    name: infra-gate
+    if: always()
+    needs: [changes, check, plan, review, apply]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check each job passed or was skipped as expected
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          ANY: ${{ needs.changes.outputs.any }}
+          PLANS: ${{ needs.changes.outputs.plans }}
+          PERSISTENT: ${{ needs.changes.outputs.persistent }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+          APPLY_RESULT: ${{ needs.apply.result }}
+        run: |
+          check=skipped
+          if [ "$ANY" = true ]; then check=success; fi
+          plan=skipped
+          if [ "$EVENT" = pull_request ] && [ "$PLANS" != "[]" ]; then plan=success; fi
+          main=skipped
+          if [ "$EVENT" != pull_request ] && [ "$REF" = refs/heads/main ] && [ "$PERSISTENT" = true ]; then
+            main=success
+          fi
+          failed=
+          for job in "changes success $CHANGES_RESULT" "check $check $CHECK_RESULT" \
+            "plan $plan $PLAN_RESULT" "review $main $REVIEW_RESULT" "apply $main $APPLY_RESULT"; do
+            read -r name want got <<<"$job"
+            echo "$name: $got, expected $want"
+            if [ "$got" != "$want" ]; then failed=true; fi
+          done
+          test -z "$failed"

@@ -1,8 +1,8 @@
 # .github/workflows
 
 GitHub Actions workflows for checks, image builds and scans for each Go service (`app.yml`),
-OpenTofu plan and apply, and manifest checks (`manifests.yml`). Workflows authenticate to Azure
-with OIDC federated to Entra ID, never stored secrets.
+OpenTofu plan and apply (`infra.yml`), and manifest checks (`manifests.yml`). Workflows
+authenticate to Azure with OIDC federated to Entra ID, never stored secrets.
 
 `app.yml` finds which `app/services` folders a pull request or a push to main changed. Each one
 gets gofmt, go vet and go test, a docker build tagged with the last commit that touched the folder,
@@ -29,5 +29,25 @@ and can be a required check. It also runs on a push to main that changes `k8s/`,
 kustomize, kubeconform and helm are release binaries pinned by version and SHA256. kustomize and
 helm use the versions Argo CD bundles. Each component README gives the command to run the same
 check on its own folder.
+
+`infra.yml` finds which OpenTofu roots under `infra` a pull request or a push to main changed. A
+root changes with its own folder or any module it calls. Each one gets `tofu fmt -check`,
+`tofu validate` and tflint with the azurerm ruleset, configured in `infra/.tflint.hcl`. A pull
+request also plans `persistent` and `platform` as `id-gh-infra-plan`, with
+`-lock=false -refresh=false`. It posts each plan as a comment with addresses, actions and counts
+only. GUIDs, IP addresses and names are masked. `argocd` needs a live cluster to plan, so it is
+validated only.
+
+A push to main that changes `persistent`, or a manual run on main, applies it as `id-gh-infra`
+behind two approvals in the `infra` environment. The first starts a refreshed plan, shown on its
+job page. The second starts the apply, which plans again and stops unless its actions match the
+reviewed plan. Both jobs let the runner's IP through the Key Vault firewall and remove it at the
+end. They also stop on any change to `module.github_oidc` or the identity group, which CI can't
+write. Apply those by hand. CI never applies `platform`.
+
+It runs on every pull request with no paths filter, so the `infra-gate` job reports on each one and
+can be a required check. Every value comes from a repository secret, so the public log masks it.
+OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are pinned by
+version and SHA256.
 
 GitHub only runs `.yml` and `.yaml` files here, so Actions ignores this README.
