@@ -373,11 +373,10 @@ Proven on 26 Nov 2026: those managers, 10 of 10 unchanged for both Applications,
 Offline, from the repo root:
 
 ```bash
-helm lint argocd/apps -f argocd/apps/values.example.yaml
+# helm lint --strict, then the chart rendered with the example values and checked
+# against the pinned schemas and the CRD catalog, with every kustomization.
+make validate-manifests
 helm template root argocd/apps -n argocd -f argocd/apps/values.example.yaml > /tmp/apps.yaml
-kubeconform -strict -summary -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
-  /tmp/apps.yaml
 # Name, wave, namespace, prune, selfHeal, sync options. Every row reads true for
 # selfHeal, and prune is false on data only.
 yq -N -r '[.metadata.name, .metadata.annotations."argocd.argoproj.io/sync-wave", .spec.destination.namespace,
@@ -387,4 +386,4 @@ yq -N -r '[.metadata.name, .metadata.annotations."argocd.argoproj.io/sync-wave",
 helm template root argocd/apps -n argocd
 ```
 
-Expect `Valid: 22, Invalid: 0, Errors: 0, Skipped: 0`, the 22 rows in wave order, and the last command to fail with `missing property 'azure'`.
+Expect `Valid: 22, Invalid: 0, Errors: 0, Skipped: 0` under `== argocd/apps` and `All manifests are valid.`, the 22 rows in wave order, and the last command to fail with `missing property 'azure'`.

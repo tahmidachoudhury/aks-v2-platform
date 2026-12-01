@@ -412,7 +412,7 @@ Expect `Premium_ZRS` and node affinity with no single-zone term. The pod lands o
 ## Validate
 
 ```bash
-kustomize build k8s/data | kubeconform -strict -ignore-missing-schemas -summary
+make validate-manifests
 ```
 
-kubeconform has no schema for ExternalSecret, so it skips the two. To check them against the CRD, extract the `v1` schema from `kubectl get crd externalsecrets.external-secrets.io -o json` and pass it with `-schema-location`, as [external-secrets](../external-secrets/README.md#validate) describes.
+It checks `k8s/data`, `k8s/data/postgres` and `k8s/data/redis`, with every other kustomization in the repo, against the pinned Kubernetes schemas and the CRD catalog, which covers the two ExternalSecrets. CI runs the same target.

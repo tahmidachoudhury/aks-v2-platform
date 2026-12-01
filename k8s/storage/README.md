@@ -153,7 +153,7 @@ The full restore drill, a new PVC from the snapshot with the Postgres data intac
 ## Validate
 
 ```bash
-kustomize build k8s/storage | kubeconform -strict -summary \
-  -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+make validate-manifests
 ```
+
+It checks this kustomization, with every other in the repo, against the pinned Kubernetes schemas and CRD catalog. CI runs the same target.

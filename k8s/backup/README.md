@@ -204,8 +204,8 @@ k delete job prune-test-1 prune-test-2 prune-test-3 --ignore-not-found
 ## Validate
 
 ```bash
-kustomize build k8s/backup | kubeconform -strict -ignore-missing-schemas -summary \
-  -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+make validate-manifests
 shellcheck k8s/backup/*.sh
 ```
+
+`make validate-manifests` checks this kustomization, with every other in the repo, against the pinned Kubernetes schemas and CRD catalog. CI runs the same target.

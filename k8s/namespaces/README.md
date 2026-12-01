@@ -188,5 +188,7 @@ Expect a Forbidden error with `exceeded quota: apps` and `limited: persistentvol
 ## Validate
 
 ```bash
-kustomize build k8s/namespaces | kubeconform -strict -summary
+make validate-manifests
 ```
+
+It checks this kustomization, with every other in the repo, against the pinned Kubernetes schemas. CI runs the same target.

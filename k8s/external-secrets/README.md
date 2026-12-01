@@ -99,8 +99,7 @@ helm template external-secrets oci://ghcr.io/external-secrets/charts/external-se
   --set-string serviceAccount.annotations."azure\.workload\.identity/client-id"=00000000-0000-0000-0000-000000000000 \
   | kubeconform -strict -ignore-missing-schemas -summary
 
-kustomize build k8s/external-secrets/store | kubeconform -strict -ignore-missing-schemas -summary
-kustomize build k8s/external-secrets/test | kubeconform -strict -ignore-missing-schemas -summary
+make validate-manifests
 ```
 
-kubeconform has no schema for the CRDs or the ESO resources, so it skips them. To check the ClusterSecretStore and ExternalSecret against their CRDs, extract each CRD's `v1` schema from the rendered chart with `yq` and pass it with `-schema-location`.
+kubeconform has no schema for the CustomResourceDefinitions the chart installs, so the chart check skips them. `make validate-manifests` checks the ClusterSecretStore in `store` and the ExternalSecret in `test` against the CRD catalog, so nothing there is skipped.

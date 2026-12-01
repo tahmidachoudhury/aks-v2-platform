@@ -66,8 +66,8 @@ To stop a run early: `kubectl --context aks-v2-platform -n default delete job lo
 ## Validate
 
 ```bash
-kustomize build k8s/loadtest | kubeconform -strict -summary
+make validate-manifests
 node --input-type=module --check < k8s/loadtest/script.js
 ```
 
-`node --check` only parses the script. k6 runs it.
+`make validate-manifests` checks this kustomization, with every other in the repo, against the pinned Kubernetes schemas. `node --check` only parses the script. k6 runs it.

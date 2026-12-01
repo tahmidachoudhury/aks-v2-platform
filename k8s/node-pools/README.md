@@ -70,7 +70,7 @@ A NodeClaim should appear within a minute or two, then a node labelled `karpente
 ## Validate
 
 ```bash
-kustomize build k8s/node-pools | kubeconform -strict -summary \
-  -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+make validate-manifests
 ```
+
+It checks this kustomization, with every other in the repo, against the pinned Kubernetes schemas and CRD catalog. CI runs the same target.

@@ -117,8 +117,10 @@ The services were never rolled out on a migration that failed at bootstrap. Day 
 Offline, from the repo root:
 
 ```bash
-kustomize build k8s/migrations | kubeconform -strict -ignore-missing-schemas -summary
+make validate-manifests
 ```
+
+It checks this kustomization, with every other in the repo, against the pinned Kubernetes and CRD schemas. CI runs the same target.
 
 With Docker, against a throwaway `postgres:16`, running the pinned image as the Job does (user 65532, read-only root, no capabilities, migrations mounted through `..data` symlinks like a ConfigMap volume, connecting as an `app` role that owns the database):
 

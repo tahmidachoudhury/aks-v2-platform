@@ -669,12 +669,10 @@ for svc in api-gateway order-service inventory-service payment-service notificat
   kustomize build k8s/apps/$svc/overlays/dev; echo ---
 done > "$TMP/dev.yaml"
 
-# Criterion 1: valid manifests. The CRD catalog covers ExternalSecret, ScaledObject and
-# TriggerAuthentication, so nothing is skipped.
-kubeconform -strict -summary \
-  -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
-  "$TMP/dev.yaml"
+# Criterion 1: valid manifests. The target checks each base and dev overlay, with
+# every other kustomization, against the pinned schemas. The CRD catalog covers
+# ExternalSecret, ScaledObject and TriggerAuthentication, so nothing is skipped.
+make validate-manifests
 
 # Criteria 1 and 2: one line per workload. Every column after the name must read
 # true 65532 RuntimeDefault true false ALL 40m 3
@@ -714,4 +712,4 @@ yq -N -r 'select(.kind == "ConfigMap" and .metadata.name == "api-gateway*") | .d
 rm -rf "$TMP"
 ```
 
-Expect `Valid: 73, Invalid: 0, Errors: 0, Skipped: 0`, then the rows each comment describes, and `10.244.0.0/16`.
+Expect `Skipped: 0` on every summary line and `All manifests are valid.`, then the rows each comment describes, and `10.244.0.0/16`.
