@@ -156,13 +156,30 @@ jobs:
           tofu_wrapper: false
           github_token: ${{ github.token }}
 
+      # The root and every module it calls.
+      - name: tofu fmt
+        run: |
+          modules=$(grep -ho 'source *= *"\.\./modules/[^"/]*' "infra/$ROOT"/*.tf \
+            | sed 's|.*"\.\./|infra/|' | sort -u || true)
+          # shellcheck disable=SC2086 # module paths have no spaces
+          tofu fmt -check -diff -recursive "infra/$ROOT" $modules
+
+      # No backend, so validate needs no Azure access. It runs even when fmt
+      # failed.
+      - name: tofu validate
+        if: ${{ !cancelled() }}
+        run: |
+          tofu -chdir="infra/$ROOT" init -backend=false -input=false
+          tofu -chdir="infra/$ROOT" validate
+
       # The ruleset goes where tflint looks for the version infra/.tflint.hcl
       # names, so tflint --init, which downloads it unchecked, never runs.
       - name: Install tflint and the azurerm ruleset
+        if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}
         run: |
-          curl -sSfL --retry 3 -o tflint.zip "https://github.com/terraform-linters/tflint/releases/download/${TFLINT_VERSION}/tflint_linux_amd64.zip"
-          curl -sSfL --retry 3 -o azurerm.zip "https://github.com/terraform-linters/tflint-ruleset-azurerm/releases/download/v${TFLINT_AZURERM_VERSION}/tflint-ruleset-azurerm_linux_amd64.zip"
+          curl -sSfL --retry 3 --retry-all-errors -o tflint.zip "https://github.com/terraform-linters/tflint/releases/download/${TFLINT_VERSION}/tflint_linux_amd64.zip"
+          curl -sSfL --retry 3 --retry-all-errors -o azurerm.zip "https://github.com/terraform-linters/tflint-ruleset-azurerm/releases/download/v${TFLINT_AZURERM_VERSION}/tflint-ruleset-azurerm_linux_amd64.zip"
           printf '%s  %s\n' \
             "$TFLINT_SHA256" tflint.zip \
             "$TFLINT_AZURERM_SHA256" azurerm.zip | sha256sum -c -
@@ -174,23 +191,9 @@ jobs:
           echo "TFLINT_PLUGIN_DIR=$plugins" >> "$GITHUB_ENV"
           bin/tflint --version
 
-      # The root and every module it calls.
-      - name: tofu fmt
-        run: |
-          modules=$(grep -ho 'source *= *"\.\./modules/[^"/]*' "infra/$ROOT"/*.tf \
-            | sed 's|.*"\.\./|infra/|' | sort -u || true)
-          # shellcheck disable=SC2086 # module paths have no spaces
-          tofu fmt -check -diff -recursive "infra/$ROOT" $modules
-
-      # No backend, so validate needs no Azure access.
-      - name: tofu validate
-        if: ${{ !cancelled() }}
-        run: |
-          tofu -chdir="infra/$ROOT" init -backend=false -input=false
-          tofu -chdir="infra/$ROOT" validate
-
-      # Runs even when fmt or validate failed, so one run reports every
-      # problem. call_module_type = "local" lints the modules the root calls.
+      # Like validate, runs even when an earlier check failed, so one run
+      # reports every problem. call_module_type = "local" lints the modules the
+      # root calls.
       - name: tflint
         if: ${{ !cancelled() }}
         run: tflint --chdir="infra/$ROOT" --config="$GITHUB_WORKSPACE/infra/.tflint.hcl"
