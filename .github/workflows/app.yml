@@ -214,16 +214,23 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # Pushes each scanned image to ACR and locks its tag (P8-04). It runs on a
-  # push to main, or a manual run on main, once every build has passed. A pull
-  # request or a run on another branch skips it. This is the only job that can
-  # mint an OIDC token, so go test and the other build steps never hold one.
-  # id-gh-app trusts the main branch subject alone (D10). Naming an
-  # environment here would change the subject.
+  # Pushes each scanned image to ACR and locks its tag (P8-04), on a push to
+  # main or a manual run on main. A pull request or a run on another branch
+  # skips it. This is the only job that can mint an OIDC token, so go test and
+  # the other build steps never hold one. id-gh-app trusts the main branch
+  # subject alone (D10). Naming an environment here would change the subject.
+  #
+  # Each service pushes once its own build passes, even if another failed,
+  # since the next push to main won't rebuild it. A service whose build failed
+  # has no image artifact, so its push fails at the download. That keeps it
+  # honest that the service didn't ship, and "Re-run failed jobs" re-runs it
+  # with the build. A push that already succeeded re-runs as a no-op.
   push:
     name: push (${{ matrix.service }})
     needs: [changes, build]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.any == 'true'
+      && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
