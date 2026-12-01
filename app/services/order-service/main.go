@@ -589,3 +589,5 @@ func waitForDB() {
 	}
 	log.Fatal("Database not ready after 120s")
 }
+
+// Scratch no-op for P8-01 CI testing.
