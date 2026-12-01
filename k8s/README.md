@@ -19,7 +19,7 @@ Argo CD applies these folders. `make up` from the repo root applies platform, fe
 5. [`data`](data/README.md): Postgres and Redis. It needs the ClusterSecretStore and the `premium-zrs` class.
 6. [`backup`](backup/README.md): the hourly snapshot CronJob in `data`.
 7. [`migrations`](migrations/README.md): the Job that builds the schema in the empty database. If it fails, the services don't start.
-8. [`apps`](apps/README.md), last: the nine services, each its own Application. The images must already be in ACR (`make images`, after a service changes).
+8. [`apps`](apps/README.md), last: the nine services, each its own Application. The images must already be in ACR. `app.yml` builds, scans and pushes each one on main when its service changes ([Images](apps/README.md#images)).
 
 Each wave waits until the one before is Healthy, so no step needs a hand. Chart versions are pinned in [`argocd/apps`](../argocd/apps), and the values each chart reads stay in its folder here. Values that must stay out of Git, such as client IDs and the vault URI, come from OpenTofu through the root ([Values that stay out of Git](../argocd/README.md#values-that-stay-out-of-git)).
 
