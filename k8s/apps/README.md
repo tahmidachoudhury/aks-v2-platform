@@ -1,6 +1,6 @@
 # apps
 
-**TL;DR:** The nine services run in the `apps` namespace. Each has a folder here named after its folder in `app/services/`, with a `base` and a `dev` overlay. One shared Kustomize component gives every workload the same pod shape. Each service is its own Argo CD Application, deployed after the migrations, which fills in the values kept out of Git. `make images` builds each service into ACR, tagged with the last commit that touched its folder. Key Vault supplies secrets through one ExternalSecret per service, and Reloader restarts only the services whose Secret changed.
+**TL;DR:** The nine services run in the `apps` namespace. Each has a folder here named after its folder in `app/services/`, with a `base` and a `dev` overlay. One shared Kustomize component gives every workload the same pod shape. Each service is its own Argo CD Application, deployed after the migrations, which fills in the values kept out of Git. On main, `app.yml` builds, scans and pushes each changed service to ACR, tagged with the last commit that touched its folder. Key Vault supplies secrets through one ExternalSecret per service, and Reloader restarts only the services whose Secret changed.
 
 Filled by P6-01 (#62), P6-02 (#63), P6-03 (#64), P6-04 (#65), P6-05 (#66), P6-06 (#67), P6-07 (#68), P6-08 (#69), P6-09 (#70), P6-10 (#71) and P6-11 (#72).
 
@@ -78,7 +78,9 @@ The root's chart checks the shape of every value before it renders: a GUID for e
 
 ## Images
 
-`make images` builds each service with `az acr build` from `app/services/<service>`, for `linux/amd64`. ACR runs the build, so you need no local Docker.
+On main, `app.yml` builds each changed service, scans it with Trivy and pushes it to ACR ([workflows](../../.github/workflows/README.md)). Then pin the new tag with `make pin-images`, commit and merge, until P8-05's bump job does it.
+
+`make images` is break-glass only. Its image skips the Trivy gate, and since it uses the same tag, CI later finds that tag already in ACR, so the scanned image never ships. It builds each service with `az acr build` from `app/services/<service>`, for `linux/amd64`. ACR runs the build, so you need no local Docker.
 
 - Tag: the first 12 characters of the last commit that touched `app/services/<service>`. A service with unchanged code keeps its tag.
 - Immutable: if the tag is already in ACR, the target skips the build. It finds out by listing the registry's repositories (`az acr repository list`), then the service's tags (`az acr repository show-tags`), and matching the tag exactly. Both calls succeed when there is nothing to list, so a build starts only when the repository or tag is absent. Any error from either, such as no access to the registry, stops `make` with az's message. After each image, built or found, the target locks the tag with `az acr repository update --write-enabled false`, so pushing or deleting that tag again fails.
@@ -294,7 +296,7 @@ While it runs, cert-manager's startupapicheck Job adds one pod, 50m, 64Mi and a 
 
 ## Morning apply
 
-Argo CD deploys the nine services last, in wave 9, after the `migrations` sync has succeeded, so a migration still running, or one that failed, holds every service back ([argocd](../../argocd/README.md#how-the-cluster-comes-up)). Each service's Application waits for its ExternalSecrets and its rollout to turn Healthy. The images must already be in ACR. Run `make images` once after a service changes, not every morning, since ACR outlives the nightly destroy. A merged tag bump deploys on its own, with no click.
+Argo CD deploys the nine services last, in wave 9, after the `migrations` sync has succeeded, so a migration still running, or one that failed, holds every service back ([argocd](../../argocd/README.md#how-the-cluster-comes-up)). Each service's Application waits for its ExternalSecrets and its rollout to turn Healthy. The images must already be in ACR. `app.yml` pushes each one on main when its service changes, and ACR outlives the nightly destroy, so nothing runs each morning. A merged tag bump deploys on its own, with no click.
 
 ## Proving it
 
@@ -308,7 +310,6 @@ PLATFORM_SUB=$(awk -F'"' '/^[[:space:]]*subscription_id[[:space:]]*=/ {print $2;
 **P6-02 (#63), criterion 3: nine images in ACR, pinned by the overlays.**
 
 ```bash
-make images
 ACR=$(tofu -chdir=infra/persistent output -raw acr_name)
 for svc in api-gateway order-service inventory-service payment-service notification-service \
            shipping-service dashboard-api worker scheduler; do

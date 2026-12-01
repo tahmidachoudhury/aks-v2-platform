@@ -4,7 +4,8 @@
 # Trivy scan that fails on fixable HIGH or CRITICAL findings (D7). A change to
 # this file, or a manual run, builds every service. The workflow runs on every
 # pull request with no paths filter (D6), so app-gate reports on each one and
-# the ruleset can require it. Images load into the runner and go nowhere else.
+# the ruleset can require it. On main, the push job then pushes each image to
+# ACR and locks its tag (P8-04). A pull request's image never leaves the runner.
 name: app
 
 on:
@@ -116,6 +117,7 @@ jobs:
       SERVICE: ${{ matrix.service }}
     defaults:
       run:
+        shell: bash # pipefail, so a failing command piped into another fails
         working-directory: app/services/${{ matrix.service }}
     steps:
       # The full history, so the image tag can name the last commit that
@@ -195,26 +197,148 @@ jobs:
           sarif_file: ${{ runner.temp }}/trivy.sarif
           category: trivy-${{ matrix.service }}
 
+      # On main, hand the exact image the gate passed to the push job, which
+      # alone can sign in to Azure. Kept for a day, long enough for "Re-run
+      # failed jobs". overwrite lets "Re-run all jobs" replace it.
+      - name: Save the image for the push job
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: docker save -o "$RUNNER_TEMP/image.tar" "$IMAGE"
+
+      - name: Upload the image for the push job
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.service }}
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  # Pushes each scanned image to ACR and locks its tag (P8-04), on a push to
+  # main or a manual run on main. A pull request or a run on another branch
+  # skips it. This is the only job that can mint an OIDC token, so go test and
+  # the other build steps never hold one. id-gh-app trusts the main branch
+  # subject alone (D10). Naming an environment here would change the subject.
+  #
+  # Each service pushes once its own build passes, even if another failed,
+  # since the next push to main won't rebuild it. A service whose build failed
+  # has no image artifact, so its push fails at the download. That keeps it
+  # honest that the service didn't ship, and "Re-run failed jobs" re-runs it
+  # with the build. A push that already succeeded re-runs as a no-op.
+  push:
+    name: push (${{ matrix.service }})
+    needs: [changes, build]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.any == 'true'
+      && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # sign in to Azure as id-gh-app
+    # One push per service at a time across runs, so a later run waits, then
+    # finds the tag already in ACR instead of racing to push it. GitHub keeps
+    # one pending run per group: a third run replaces it, and the replaced
+    # run's push shows as cancelled.
+    concurrency:
+      group: ${{ github.workflow }}-acr-push-${{ matrix.service }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    env:
+      SERVICE: ${{ matrix.service }}
+    defaults:
+      run:
+        shell: bash # pipefail, so a failing command piped into another fails
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ matrix.service }}
+          path: ${{ runner.temp }}/image
+
+      # The tag comes from the image the build scanned, so it can't drift from
+      # what the gate passed.
+      - name: Load the scanned image
+        run: |
+          loaded=$(docker load -i "$RUNNER_TEMP/image/image.tar")
+          echo "$loaded"
+          image=$(sed -nE 's#^Loaded image: (docker\.io/library/)?##p' <<<"$loaded")
+          [[ "$image" =~ ^"$SERVICE":[0-9a-f]{12}$ ]] \
+            || { echo "The artifact doesn't hold one $SERVICE image with a commit tag." >&2; exit 1; }
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "TAG=${image#*:}" >> "$GITHUB_ENV"
+
+      - name: Sign in to Azure
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID_APP }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # The subscription and tenant display names aren't secrets, so the log
+      # doesn't mask them, and az acr can print them in a warning. az account
+      # show reads the local profile; a failure stops the step before az acr.
+      - name: Mask the Azure display names
+        run: |
+          sub_name=$(az account show --query name -o tsv)
+          tenant_name=$(az account show --query tenantDisplayName -o tsv)
+          for name in "$sub_name" "$tenant_name"; do
+            if [ -n "$name" ]; then echo "::add-mask::$name"; fi
+          done
+
+      # Tags are immutable, as in make images (D5). A tag already in ACR is
+      # never pushed again. Listing the repositories, then the service's tags,
+      # succeeds when nothing is there, so an auth or network error fails the
+      # step rather than reading as "not there". The lock runs either way, so a
+      # re-run finishes a run that pushed but failed to lock. It stops an
+      # accidental overwrite or delete of the tag. AcrPush can lift it, so it
+      # is no guard against a compromised main build. The registry name is a
+      # secret, so the log masks it.
+      - name: Push the image to ACR and lock the tag
+        env:
+          ACR_NAME: ${{ secrets.ACR_NAME }}
+        run: |
+          [[ "$ACR_NAME" =~ ^[a-z0-9]{5,50}$ ]] || { echo "The ACR_NAME secret is not a registry name." >&2; exit 1; }
+          az acr login --name "$ACR_NAME"
+          repos=$(az acr repository list --name "$ACR_NAME" -o tsv)
+          tags=
+          if grep -qxF "$SERVICE" <<<"$repos"; then
+            tags=$(az acr repository show-tags --name "$ACR_NAME" --repository "$SERVICE" -o tsv)
+          fi
+          if grep -qxF "$TAG" <<<"$tags"; then
+            echo "$IMAGE is already in ACR, so nothing is pushed."
+          else
+            docker tag "$IMAGE" "$ACR_NAME.azurecr.io/$IMAGE"
+            docker push "$ACR_NAME.azurecr.io/$IMAGE"
+          fi
+          az acr repository update --name "$ACR_NAME" --image "$IMAGE" --write-enabled false >/dev/null
+          echo "$IMAGE is locked with write-enabled false."
+
   # The required check. It runs even when the other jobs fail or are skipped.
   # It passes when changes passed and build passed, or build was skipped
-  # because no service changed.
+  # because no service changed. push passes, or is skipped off main, so a
+  # failed push on main fails the gate.
   app-gate:
     name: app-gate
     if: always()
-    needs: [changes, build]
+    needs: [changes, build, push]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check changes and build passed
+      - name: Check changes, build and push passed
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           BUILD_RESULT: ${{ needs.build.result }}
+          PUSH_RESULT: ${{ needs.push.result }}
           ANY: ${{ needs.changes.outputs.any }}
         run: |
-          echo "changes: $CHANGES_RESULT, services changed: ${ANY:-unknown}, build: $BUILD_RESULT"
+          echo "changes: $CHANGES_RESULT, services changed: ${ANY:-unknown}, build: $BUILD_RESULT, push: $PUSH_RESULT"
           test "$CHANGES_RESULT" = success
           if [ "$ANY" = true ]; then
             test "$BUILD_RESULT" = success
           else
             test "$BUILD_RESULT" = skipped
           fi
+          test "$PUSH_RESULT" = success || test "$PUSH_RESULT" = skipped
