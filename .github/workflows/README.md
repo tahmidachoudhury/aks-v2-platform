@@ -19,7 +19,7 @@ Each tag is then locked with `--write-enabled false`, which stops an accidental 
 AcrPush can lift the lock, so it does not protect against a compromised main build.
 
 A change to `app.yml`, or a manual run, builds every service. The workflow runs on every pull
-request with no paths filter, so its `app-gate` job reports on each one and can be a required
+request with no paths filter, so its `app-gate` job reports on each one and is a required
 check. Trivy is a release binary pinned by version and SHA256 in the workflow.
 
 Each push to main diffs only its own commits, so the next push doesn't rebuild a service whose main
@@ -32,7 +32,7 @@ kubeconform against the Kubernetes schemas for the cluster's version and the CRD
 pinned to a commit in the workflow. Every check runs, then the job fails if any did.
 
 It runs on every pull request with no paths filter, so the `manifests-gate` job reports on each one
-and can be a required check. It also runs on a push to main that changes `k8s/`, `argocd/` or
+and is a required check. It also runs on a push to main that changes `k8s/`, `argocd/` or
 `manifests.yml` itself.
 
 kustomize, kubeconform and helm are release binaries pinned by version and SHA256. kustomize and
@@ -62,7 +62,7 @@ approval holds its place, so an apply left unapproved holds the queue until it i
 rejected or times out. To recover from either case, start a manual run on main.
 
 The workflow runs on every pull request with no paths filter, so the `infra-gate` job reports on
-each one and can be a required check. Every value comes from a repository secret, so the public log
+each one and is a required check. Every value comes from a repository secret, so the public log
 masks it. The plan, review and apply jobs send their tofu output and the firewall steps' az output
 through the same filter as the comment. It masks GUIDs, long base64 and hex IDs, and IPv4
 addresses. The check job's fmt and validate output isn't filtered, since it only echoes committed
