@@ -664,3 +664,5 @@ func waitForDB() {
 	}
 	log.Fatal("Database not ready after 120s")
 }
+
+// Throwaway change to exercise CI for P8-04. Never merged.
