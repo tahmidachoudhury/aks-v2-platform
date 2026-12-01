@@ -370,13 +370,14 @@ Proven on 26 Nov 2026: those managers, 10 of 10 unchanged for both Applications,
 
 ## Validate
 
-Offline, from the repo root:
+From the repo root. `.github/workflows/manifests.yml` checks this chart on every pull request, and the first three commands run its check. kubeconform downloads the pinned schemas. CI uses helm v4.3.1 and kubeconform v0.8.0, and your versions can differ:
 
 ```bash
-helm lint argocd/apps -f argocd/apps/values.example.yaml
+helm lint --strict argocd/apps -f argocd/apps/values.example.yaml
 helm template root argocd/apps -n argocd -f argocd/apps/values.example.yaml > /tmp/apps.yaml
-kubeconform -strict -summary -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+kubeconform -strict -summary -kubernetes-version 1.37.0 \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
   /tmp/apps.yaml
 # Name, wave, namespace, prune, selfHeal, sync options. Every row reads true for
 # selfHeal, and prune is false on data only.

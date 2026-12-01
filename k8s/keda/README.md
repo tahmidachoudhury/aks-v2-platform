@@ -92,4 +92,4 @@ helm template keda keda --repo https://kedacore.github.io/charts \
   | kubeconform -strict -ignore-missing-schemas -summary
 ```
 
-kubeconform has no schema for the six CRDs the chart installs, so it skips them. The ScaledObject and TriggerAuthentication are checked against the CRD catalog in [apps](../apps/README.md#validate).
+kubeconform has no schema for the six CRDs the chart installs, so it skips them. `.github/workflows/manifests.yml` checks the worker's ScaledObject and TriggerAuthentication against the CRD catalog on every pull request ([apps](../apps/README.md#validate)).

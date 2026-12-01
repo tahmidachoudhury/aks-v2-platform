@@ -203,9 +203,12 @@ k delete job prune-test-1 prune-test-2 prune-test-3 --ignore-not-found
 
 ## Validate
 
+`.github/workflows/manifests.yml` checks this folder on every pull request. The first command runs the same kubeconform check from the repo root (it downloads the pinned schemas; CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ). A summary of `0 resource found` means the folder rendered nothing, which CI would fail:
+
 ```bash
-kustomize build k8s/backup | kubeconform -strict -ignore-missing-schemas -summary \
-  -schema-location default \
-  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+set -o pipefail
+kustomize build k8s/backup | kubeconform -strict -summary -kubernetes-version 1.37.0 \
+  -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' -
 shellcheck k8s/backup/*.sh
 ```
