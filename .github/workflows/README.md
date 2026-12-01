@@ -13,3 +13,5 @@ on each one and can be a required check. Trivy is a release binary pinned by ver
 the workflow.
 
 GitHub only runs `.yml` and `.yaml` files here, so Actions ignores this README.
+
+<!-- Throwaway line for the P8-02 docs-only CI check. Do not merge. -->
