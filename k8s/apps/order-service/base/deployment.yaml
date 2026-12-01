@@ -1,6 +1,6 @@
 # Orders and their status. Publishes order events to Service Bus as
 # id-order-service.
-apiVersion: apps/v9
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: order-service
