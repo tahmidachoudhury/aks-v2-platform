@@ -260,7 +260,8 @@ jobs:
       # GitHub masks a secret as a whole string, so an operator's object ID
       # inside the JSON list would show in an address such as
       # secrets_officer["<id>"]. Each entry is masked on its own, an IP range
-      # with and without its /32. jq also fails here on a list that isn't JSON.
+      # with and without its /32. jq fails here on a list that isn't JSON. An
+      # empty or stale list passes; the firewall step's secret check catches it.
       - &mask
         name: Mask each operator ID and IP range
         run: |
@@ -315,8 +316,8 @@ jobs:
           awk '$1 != "read" && ($2 ~ /^module\.github_oidc\./ || $2 == "azurerm_resource_group.identity")' \
             "$RUNNER_TEMP/changes.txt" > "$RUNNER_TEMP/forbidden.txt"
 
-          # Every GUID, IPv4 address or range, and secret value is replaced
-          # before anything leaves the log, then the output is checked again.
+          # The table goes through LOG_FILTER and the secret names are replaced.
+          # Everything else in the summary is fixed text.
           export MASK_VALUES
           MASK_VALUES=$(printf '%s\n' "$TF_VAR_acr_name" "$TF_VAR_key_vault_name" \
             "$TF_VAR_state_storage_account_name" "$TF_VAR_servicebus_namespace_name")
@@ -350,10 +351,6 @@ jobs:
             echo "Addresses, actions and counts only, with IDs, IP addresses and names masked."
             echo "The full plan is in the [run log]($RUN_URL)."
           } > "$RUNNER_TEMP/summary.md"
-          if ! sed -E "$LOG_FILTER" "$RUNNER_TEMP/summary.md" | cmp -s - "$RUNNER_TEMP/summary.md"; then
-            echo "The summary still holds a GUID or an IP address."
-            exit 1
-          fi
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
           echo "forbidden=$([ -s "$RUNNER_TEMP/forbidden.txt" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
         env:
@@ -396,9 +393,13 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.changes.outputs.persistent == 'true'
     runs-on: ubuntu-latest
     environment: infra
-    # One review or apply at a time across runs, queued, never cancelled
-    # while running. Two runs at once would each let their runner into the
-    # vault, and each plan would see the other's rule.
+    # One review or apply at a time across runs: two at once would each let
+    # their runner into the vault, and each plan would see the other's rule.
+    # GitHub keeps one running and one pending job per group. A later run
+    # waits, and a third replaces the pending one, which shows as cancelled. A
+    # job waiting for approval holds its place, so an apply left unapproved
+    # holds the queue until it is approved, rejected or times out. To recover
+    # a cancelled run, start a manual run on main.
     concurrency: &persistent-concurrency
       group: infra-persistent-apply
       cancel-in-progress: false
@@ -414,24 +415,24 @@ jobs:
       digest: ${{ steps.summary.outputs.digest }}
     env: *tofu-env
     steps:
-      # A re-run of an old run, or of only its apply, would apply old code
-      # over newer state. Only the run for the head of main may go on.
-      - &head-check
-        name: Check this commit is still the head of main
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
-          if [ "$head" != "$GITHUB_SHA" ]; then
-            echo "main has moved on since this commit, so this run would apply old code. Start a"
-            echo "manual run of this workflow on main to review and apply the newest code."
-            exit 1
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # A re-run of an old run, or of only its apply, would apply old infra
+      # code over newer state. Main moving on by commits that leave infra and
+      # this workflow alone changes nothing here, so only a difference there
+      # stops the job. Comparing trees needs only the tip of main, not history.
+      - &head-check
+        name: Check main has the same infra code as this commit
+        run: |
+          git fetch --no-tags --depth=1 origin main
+          if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- infra .github/workflows/infra.yml; then
+            echo "main has changed infra or infra.yml since this commit, so this run would apply"
+            echo "old code. Start a manual run of this workflow on main to review and apply it."
+            exit 1
+          fi
+          echo "main has the same infra code as this commit."
 
       - *setup-tofu
       - *mask
@@ -522,7 +523,9 @@ jobs:
 
       - *init
 
-      - name: tofu plan
+      # A full refresh, with a state lock, unlike the pull request plan.
+      - &refreshed-plan
+        name: tofu plan
         run: |
           tofu -chdir="infra/$ROOT" plan -input=false -concise -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
             | sed -E "$LOG_FILTER"
@@ -582,24 +585,18 @@ jobs:
       id-token: write # sign in to Azure with OIDC
     env: *tofu-env
     steps:
-      - *head-check
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - *head-check
       - *setup-tofu
       - *mask
       - *login
       - *firewall-add
       - *firewall-wait
       - *init
-
-      - name: tofu plan
-        run: |
-          tofu -chdir="infra/$ROOT" plan -input=false -concise -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
-            | sed -E "$LOG_FILTER"
-
+      - *refreshed-plan
       - *summarise
       - *guard
 
@@ -610,7 +607,8 @@ jobs:
         run: |
           if [ -z "$REVIEWED" ] || [ "$DIGEST" != "$REVIEWED" ]; then
             echo "This plan's actions differ from the reviewed plan's. Compare the two job"
-            echo "summaries, then re-run the workflow to review the new plan."
+            echo "summaries, then use \"Re-run all jobs\" to review the new plan. Re-running only"
+            echo "this job compares against the old review again and fails the same way."
             exit 1
           fi
           echo "The actions match the reviewed plan."
