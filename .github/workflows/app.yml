@@ -85,10 +85,12 @@ jobs:
             fi
           fi
 
-          # A service deleted in the range has nothing left to build.
-          services=$(for svc in $changed; do
-            if [ -f "app/services/$svc/Dockerfile" ]; then echo "$svc"; fi
-          done | jq -Rnc '[inputs]')
+          # A service whose folder is gone has nothing left to build. A folder
+          # with no Dockerfile stays in, so its build fails rather than being
+          # skipped. read takes each name whole, spaces and all.
+          services=$(while IFS= read -r svc; do
+            if [ -n "$svc" ] && [ -d "app/services/$svc" ]; then printf '%s\n' "$svc"; fi
+          done <<<"$changed" | jq -Rnc '[inputs]')
           echo "Services to build: $services"
           echo "services=$services" >> "$GITHUB_OUTPUT"
           if [ "$services" = "[]" ]; then
