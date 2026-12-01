@@ -47,7 +47,9 @@ write. Apply those by hand. CI never applies `platform`.
 
 It runs on every pull request with no paths filter, so the `infra-gate` job reports on each one and
 can be a required check. Every value comes from a repository secret, so the public log masks it.
-OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are pinned by
-version and SHA256.
+All tofu output goes through the same GUID and IPv4 filter as the comment before it reaches the
+log, and the plan file never leaves the runner. The raw plan is only available by running it
+locally. OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are
+pinned by version and SHA256.
 
 GitHub only runs `.yml` and `.yaml` files here, so Actions ignores this README.

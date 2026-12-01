@@ -11,7 +11,11 @@
 #
 # Actions logs are public on this repo. Every value comes from a repository
 # secret, one per value (D9), so the log masks it, and each entry of the JSON
-# list secrets is masked on its own too. The plan file never leaves the runner.
+# list secrets is masked on its own too. All tofu output, and az errors, go
+# through LOG_FILTER, which replaces every GUID and IPv4 address, so the log
+# never shows a principal or resource ID (D2, amended 1 Dec). The plan file
+# never leaves the runner, so the raw plan is only available by running it
+# locally.
 name: infra
 
 on:
@@ -224,6 +228,10 @@ jobs:
     env: &tofu-env
       ROOT: ${{ matrix.root || 'persistent' }}
       TF_IN_AUTOMATION: "1"
+      # A sed -E script. Every step that prints tofu output, or az errors,
+      # pipes it through this, and the plan summary uses it too. Steps run
+      # with pipefail, so a failing tofu still fails the step.
+      LOG_FILTER: 's#[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}#<guid>#g; s#([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?#<ipv4>#g'
       ARM_USE_OIDC: "true"
       ARM_CLIENT_ID: ${{ github.event_name == 'pull_request' && secrets.AZURE_CLIENT_ID_INFRA_PLAN || secrets.AZURE_CLIENT_ID_INFRA }}
       ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
@@ -270,18 +278,21 @@ jobs:
             -backend-config="storage_account_name=$TF_VAR_state_storage_account_name" \
             -backend-config="container_name=tfstate" \
             -backend-config="use_azuread_auth=true" \
-            -backend-config="use_oidc=true"
+            -backend-config="use_oidc=true" 2>&1 | sed -E "$LOG_FILTER"
 
       - name: tofu plan
         id: plan
-        run: tofu -chdir="infra/$ROOT" plan -input=false -lock=false -refresh=false -out="$RUNNER_TEMP/plan.tfplan"
+        run: |
+          tofu -chdir="infra/$ROOT" plan -input=false -lock=false -refresh=false -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
+            | sed -E "$LOG_FILTER"
 
       # Writes the summary for the comment and the job page. See below.
       - &summarise
         name: Summarise the plan
         id: summary
         run: |
-          tofu -chdir="infra/$ROOT" show -json "$RUNNER_TEMP/plan.tfplan" > "$RUNNER_TEMP/plan.json"
+          tofu -chdir="infra/$ROOT" show -json "$RUNNER_TEMP/plan.tfplan" 2> >(sed -E "$LOG_FILTER" >&2) \
+            > "$RUNNER_TEMP/plan.json"
 
           # One line per resource that changes, sorted: its action, then its
           # address. The main jobs compare these lines by their hash.
@@ -300,13 +311,11 @@ jobs:
 
           # Every GUID, IPv4 address or range, and secret value is replaced
           # before anything leaves the log, then the output is checked again.
-          guid='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
-          ipv4='([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?'
           export MASK_VALUES
           MASK_VALUES=$(printf '%s\n' "$TF_VAR_acr_name" "$TF_VAR_key_vault_name" \
             "$TF_VAR_state_storage_account_name" "$TF_VAR_servicebus_namespace_name")
           mask() {
-            sed -E "s#$guid#<guid>#g; s#$ipv4#<ipv4>#g" | perl -pe '
+            sed -E "$LOG_FILTER" | perl -pe '
               BEGIN { @values = grep { length } split /\n/, $ENV{MASK_VALUES} }
               for my $v (@values) { s/\Q$v\E/***/g }'
           }
@@ -335,7 +344,7 @@ jobs:
             echo "Addresses, actions and counts only, with IDs, IP addresses and names masked."
             echo "The full plan is in the [run log]($RUN_URL)."
           } > "$RUNNER_TEMP/summary.md"
-          if grep -Eq "$guid|$ipv4" "$RUNNER_TEMP/summary.md"; then
+          if ! sed -E "$LOG_FILTER" "$RUNNER_TEMP/summary.md" | cmp -s - "$RUNNER_TEMP/summary.md"; then
             echo "The summary still holds a GUID or an IP address."
             exit 1
           fi
@@ -422,7 +431,7 @@ jobs:
           echo "::add-mask::$ip"
           rules() {
             az keyvault show --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
-              --query 'properties.networkAcls.ipRules[].value || `[]`' -o json
+              --query 'properties.networkAcls.ipRules[].value || `[]`' -o json 2> >(sed -E "$LOG_FILTER" >&2)
           }
           before=$(rules)
           echo "Key Vault IP rules before the run: $(jq length <<<"$before")"
@@ -431,7 +440,7 @@ jobs:
           if ! jq -e --arg ip "$ip" 'any(. == $ip or . == "\($ip)/32")' <<<"$before" >/dev/null; then
             echo "RUNNER_RULE_ADDED=true" >> "$GITHUB_ENV"
             az keyvault network-rule add --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
-              --ip-address "$ip/32" --only-show-errors -o none
+              --ip-address "$ip/32" --only-show-errors -o none 2>&1 | sed -E "$LOG_FILTER"
           fi
           rule=$(rules | jq -r --arg ip "$ip" 'map(select(. == $ip or . == "\($ip)/32")) | first // empty')
           if [ -z "$rule" ]; then
@@ -453,7 +462,7 @@ jobs:
               echo "The vault answered on attempt $attempt and lists $count secrets."
               exit 0
             fi
-            echo "Attempt $attempt: $(head -n 1 "$RUNNER_TEMP/kv.err")"
+            echo "Attempt $attempt: $(head -n 1 "$RUNNER_TEMP/kv.err" | sed -E "$LOG_FILTER")"
             sleep 15
           done
           echo "The vault still refuses the runner after 15 minutes."
@@ -462,7 +471,9 @@ jobs:
       - *init
 
       - name: tofu plan
-        run: tofu -chdir="infra/$ROOT" plan -input=false -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan"
+        run: |
+          tofu -chdir="infra/$ROOT" plan -input=false -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
+            | sed -E "$LOG_FILTER"
 
       - *summarise
 
@@ -484,9 +495,10 @@ jobs:
         if: always() && env.RUNNER_RULE_ADDED == 'true'
         run: |
           az keyvault network-rule remove --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
-            --ip-address "$RUNNER_IP/32" --only-show-errors -o none
-          echo "Key Vault IP rules after the run: $(az keyvault show --subscription "$ARM_SUBSCRIPTION_ID" \
-            -n "$TF_VAR_key_vault_name" --query 'length(properties.networkAcls.ipRules || `[]`)' -o tsv)"
+            --ip-address "$RUNNER_IP/32" --only-show-errors -o none 2>&1 | sed -E "$LOG_FILTER"
+          count=$(az keyvault show --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
+            --query 'length(properties.networkAcls.ipRules || `[]`)' -o tsv 2> >(sed -E "$LOG_FILTER" >&2))
+          echo "Key Vault IP rules after the run: $count"
 
   # The second infra approval starts this job. It plans again on its own runner
   # and applies that plan only if its actions match the reviewed plan's, so
@@ -515,7 +527,9 @@ jobs:
       - *init
 
       - name: tofu plan
-        run: tofu -chdir="infra/$ROOT" plan -input=false -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan"
+        run: |
+          tofu -chdir="infra/$ROOT" plan -input=false -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
+            | sed -E "$LOG_FILTER"
 
       - *summarise
       - *guard
@@ -533,7 +547,9 @@ jobs:
           echo "The actions match the reviewed plan."
 
       - name: tofu apply
-        run: tofu -chdir="infra/$ROOT" apply -input=false -lock-timeout=5m "$RUNNER_TEMP/plan.tfplan"
+        run: |
+          tofu -chdir="infra/$ROOT" apply -input=false -lock-timeout=5m "$RUNNER_TEMP/plan.tfplan" 2>&1 \
+            | sed -E "$LOG_FILTER"
 
       - *firewall-remove
 
