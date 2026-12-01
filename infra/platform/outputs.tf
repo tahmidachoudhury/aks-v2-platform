@@ -92,3 +92,5 @@ output "log_analytics_workspace_guid" {
   description = "Workspace GUID, for az monitor log-analytics query --workspace."
   value       = module.loganalytics.workspace_id
 }
+
+# Scratch no-op for P8-01 CI testing.
