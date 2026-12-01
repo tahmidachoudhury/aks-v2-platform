@@ -74,7 +74,9 @@ jobs:
             echo "No commit range for this $EVENT, so every service builds."
             changed=$all
           else
-            files=$(git diff --name-only "$range")
+            # --no-renames lists a moved file under its old path too, so the
+            # folder it left still builds; quotePath keeps non-ASCII names whole.
+            files=$(git -c core.quotePath=false diff --name-only --no-renames "$range")
             if grep -qxF .github/workflows/app.yml <<<"$files"; then
               echo "app.yml changed in $range, so every service builds."
               changed=$all
@@ -143,10 +145,14 @@ jobs:
         run: go test -race ./...
 
       # The tag is the last commit that touched the service, cut to 12
-      # characters, as make images tags it (D5).
+      # characters, as make images tags it (D5). A pull request checks out a
+      # throwaway merge commit, so its tag comes from the pull request head.
       - name: Build the image
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          tag=$(git log -1 --format=%H -- . | cut -c1-12)
+          rev=${HEAD_SHA:-HEAD}
+          tag=$(git log -1 --format=%H "$rev" -- . | cut -c1-12)
           docker buildx build --platform linux/amd64 --load -t "$SERVICE:$tag" .
           echo "IMAGE=$SERVICE:$tag" >> "$GITHUB_ENV"
 
