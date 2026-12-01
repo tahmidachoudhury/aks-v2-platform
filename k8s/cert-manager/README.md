@@ -102,6 +102,7 @@ This test uses one of the test host's five production certificates for the week.
 ## Validate
 
 ```bash
+set -o pipefail
 # The repo's own Helm repository config, as infra/argocd uses, so a stale entry
 # in your own Helm config can't fail the render. Run from the repo root.
 export HELM_REPOSITORY_CONFIG="$PWD/.helm/repositories.yaml" HELM_REPOSITORY_CACHE="$PWD/.helm/cache"
@@ -112,4 +113,4 @@ kustomize build k8s/cert-manager | kubeconform -strict -summary -kubernetes-vers
   -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' -
 ```
 
-`.github/workflows/manifests.yml` checks the ClusterIssuers in this folder on every pull request, and the last command runs its check. It downloads the pinned schemas. CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ.
+`.github/workflows/manifests.yml` checks the ClusterIssuers in this folder on every pull request, and the last command runs the same kubeconform check. It downloads the pinned schemas. CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ. A summary of `0 resource found` means the folder rendered nothing, which CI would fail.

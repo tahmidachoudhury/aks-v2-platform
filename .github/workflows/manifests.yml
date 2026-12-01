@@ -52,7 +52,8 @@ jobs:
       # cluster moves to a new minor version (kubernetes_version in
       # infra/platform), and the CRDs catalog commit when an operator upgrade
       # brings a new CRD version. The component READMEs repeat these in their
-      # Validate commands, so update them too.
+      # Validate commands, so update them too. This lists every file to change:
+      #   grep -rlE 'e62c03bd5a52|b50f3fbc4516|kubernetes-version 1\.37' k8s argocd .github
       K8S_VERSION: 1.37.0
       K8S_SCHEMAS: https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json
       CRDS_CATALOG: https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json

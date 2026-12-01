@@ -660,14 +660,18 @@ The drain skips Postgres and Redis. Their budgets are `maxUnavailable: 0` ([data
 
 ## Validate
 
-Run from the repo root. Each overlay builds with its placeholders, which are valid values for the schema checks. `.github/workflows/manifests.yml` checks each base and dev overlay on every pull request, and criterion 1 below runs the same check on the overlays. It downloads the pinned schemas. CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ:
+Run from the repo root. Each overlay builds with its placeholders, which are valid values for the schema checks. `.github/workflows/manifests.yml` checks each base and dev overlay on every pull request, and criterion 1 below runs the same kubeconform check on the overlays. It downloads the pinned schemas. CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ. The build stops at the first overlay that fails to build:
 
 ```bash
+set -o pipefail
 TMP=$(mktemp -d)
-for svc in api-gateway order-service inventory-service payment-service notification-service \
-           shipping-service dashboard-api worker scheduler; do
-  kustomize build k8s/apps/$svc/overlays/dev; echo ---
-done > "$TMP/dev.yaml"
+(
+  for svc in api-gateway order-service inventory-service payment-service notification-service \
+             shipping-service dashboard-api worker scheduler; do
+    kustomize build k8s/apps/$svc/overlays/dev || exit 1
+    echo ---
+  done
+) > "$TMP/dev.yaml"
 
 # Criterion 1: valid manifests. The CRD catalog covers ExternalSecret, ScaledObject and
 # TriggerAuthentication, so nothing is skipped.
