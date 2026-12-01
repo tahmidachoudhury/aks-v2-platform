@@ -97,3 +97,7 @@ output "workload_identity_client_ids" {
   description = "Client ID of each workload identity, by ServiceAccount name, for the azure.workload.identity/client-id annotations. Not committed yet: see modules/workload-identity/README.md."
   value       = module.workload_identity.client_ids
 }
+
+output "scratch" {
+  value    = var.does_not_exist
+}
