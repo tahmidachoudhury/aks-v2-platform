@@ -11,11 +11,13 @@
 #
 # Actions logs are public on this repo. Every value comes from a repository
 # secret, one per value (D9), so the log masks it, and each entry of the JSON
-# list secrets is masked on its own too. All tofu output, and az errors, go
-# through LOG_FILTER, which replaces every GUID and IPv4 address, so the log
-# never shows a principal or resource ID (D2, amended 1 Dec). The plan file
-# never leaves the runner, so the raw plan is only available by running it
-# locally.
+# list secrets is masked on its own too. The tofu output of the plan, review
+# and apply jobs, and the az output of the firewall steps, go through
+# LOG_FILTER, which replaces GUIDs, long base64 and hex IDs, and IPv4
+# addresses (D2, amended 1 Dec). The check job's fmt and validate output is
+# not filtered: it only echoes committed code. azure/login's own errors, with
+# their trace and correlation IDs, can't be filtered. The plan file never
+# leaves the runner, so the raw plan is only available by running it locally.
 name: infra
 
 on:
@@ -221,17 +223,20 @@ jobs:
       fail-fast: false
       matrix:
         root: ${{ fromJSON(needs.changes.outputs.plans) }}
-    # Shared by every job that runs tofu against Azure. ROOT falls back to
-    # persistent in the main jobs, which have no matrix. The provider and the
+    # Shared by every job that runs tofu against Azure. The main jobs have a
+    # one-entry matrix, so ROOT reads the same everywhere. The provider and the
     # backend sign in with OIDC themselves, so tokens never go stale mid-run.
     # A pull request uses the plan identity, anything else the infra one.
     env: &tofu-env
-      ROOT: ${{ matrix.root || 'persistent' }}
+      ROOT: ${{ matrix.root }}
       TF_IN_AUTOMATION: "1"
-      # A sed -E script. Every step that prints tofu output, or az errors,
+      # A sed -E script. Every step that prints tofu output, or az output,
       # pipes it through this, and the plan summary uses it too. Steps run
-      # with pipefail, so a failing tofu still fails the step.
-      LOG_FILTER: 's#[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}#<guid>#g; s#([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?#<ipv4>#g'
+      # with pipefail, so a failing tofu still fails the step. In order: GUIDs,
+      # base64 runs of 40 or more characters (the azurerm_client_config ID
+      # encodes the client, object and subscription IDs), 32-character hex IDs
+      # such as Key Vault secret versions, then IPv4 addresses and ranges.
+      LOG_FILTER: 's#[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}#<guid>#g; s#[A-Za-z0-9+/]{40,}={0,2}#<base64>#g; s#[0-9a-fA-F]{32}#<hex>#g; s#([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?#<ipv4>#g'
       ARM_USE_OIDC: "true"
       ARM_CLIENT_ID: ${{ github.event_name == 'pull_request' && secrets.AZURE_CLIENT_ID_INFRA_PLAN || secrets.AZURE_CLIENT_ID_INFRA }}
       ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
@@ -259,13 +264,14 @@ jobs:
       - &mask
         name: Mask each operator ID and IP range
         run: |
-          entries=$(jq -r '.[]' <<<"$TF_VAR_operator_object_ids"; jq -r '.[]' <<<"$KEY_VAULT_ALLOWED_IP_RANGES")
+          operators=$(jq -r '.[]' <<<"$TF_VAR_operator_object_ids")
+          ranges=$(jq -r '.[]' <<<"$KEY_VAULT_ALLOWED_IP_RANGES")
           while IFS= read -r entry; do
             if [ -n "$entry" ]; then
               echo "::add-mask::$entry"
               echo "::add-mask::${entry%/32}"
             fi
-          done <<<"$entries"
+          done < <(printf '%s\n' "$operators" "$ranges")
           echo "TF_VAR_key_vault_allowed_ip_ranges=$KEY_VAULT_ALLOWED_IP_RANGES" >> "$GITHUB_ENV"
 
       # infra/backend.hcl is gitignored, so its values come from secrets here.
@@ -283,7 +289,7 @@ jobs:
       - name: tofu plan
         id: plan
         run: |
-          tofu -chdir="infra/$ROOT" plan -input=false -lock=false -refresh=false -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
+          tofu -chdir="infra/$ROOT" plan -input=false -concise -lock=false -refresh=false -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
             | sed -E "$LOG_FILTER"
 
       # Writes the summary for the comment and the job page. See below.
@@ -390,6 +396,15 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.changes.outputs.persistent == 'true'
     runs-on: ubuntu-latest
     environment: infra
+    # One review or apply at a time across runs, queued, never cancelled
+    # while running. Two runs at once would each let their runner into the
+    # vault, and each plan would see the other's rule.
+    concurrency: &persistent-concurrency
+      group: infra-persistent-apply
+      cancel-in-progress: false
+    strategy:
+      matrix:
+        root: [persistent]
     # Up to 15 minutes of it waiting for the Key Vault firewall.
     timeout-minutes: 30
     permissions:
@@ -399,6 +414,21 @@ jobs:
       digest: ${{ steps.summary.outputs.digest }}
     env: *tofu-env
     steps:
+      # A re-run of an old run, or of only its apply, would apply old code
+      # over newer state. Only the run for the head of main may go on.
+      - &head-check
+        name: Check this commit is still the head of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "main has moved on since this commit, so this run would apply old code. Start a"
+            echo "manual run of this workflow on main to review and apply the newest code."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -434,9 +464,31 @@ jobs:
               --query 'properties.networkAcls.ipRules[].value || `[]`' -o json 2> >(sed -E "$LOG_FILTER" >&2)
           }
           before=$(rules)
-          echo "Key Vault IP rules before the run: $(jq length <<<"$before")"
+          count=$(jq length <<<"$before")
+          echo "Key Vault IP rules before the run: $count"
+
+          # The apply sets the firewall to the secret's ranges plus the runner,
+          # so a stale or empty secret would replace the operators' rules.
+          # Compare both in /32 form first, counts only. A rule for this
+          # runner's IP that is already there and isn't in the secret is left
+          # out, and stays at the end.
+          norm='map(if test("/") then . else . + "/32" end) | unique'
+          secret=$(jq -c "$norm" <<<"$KEY_VAULT_ALLOWED_IP_RANGES")
+          vault=$(jq -c --arg rule "$ip/32" --argjson secret "$secret" \
+            "$norm | if (\$secret | index(\$rule)) then . else map(select(. != \$rule)) end" <<<"$before")
+          if [ "$(jq length <<<"$secret")" -eq 0 ]; then
+            echo "KEY_VAULT_ALLOWED_IP_RANGES is an empty list. Set it to the operators' ranges."
+            exit 1
+          fi
+          if [ "$secret" != "$vault" ]; then
+            echo "The vault has $(jq length <<<"$vault") operator rules and KEY_VAULT_ALLOWED_IP_RANGES"
+            echo "has $(jq length <<<"$secret"), and they differ. Make the secret match terraform.tfvars and"
+            echo "the vault, or remove a runner rule an earlier run left behind, then re-run."
+            exit 1
+          fi
+
           echo "RUNNER_IP=$ip" >> "$GITHUB_ENV"
-          # A rule that was already there, for whatever reason, stays at the end.
+          echo "RULES_BEFORE=$count" >> "$GITHUB_ENV"
           if ! jq -e --arg ip "$ip" 'any(. == $ip or . == "\($ip)/32")' <<<"$before" >/dev/null; then
             echo "RUNNER_RULE_ADDED=true" >> "$GITHUB_ENV"
             az keyvault network-rule add --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
@@ -472,7 +524,7 @@ jobs:
 
       - name: tofu plan
         run: |
-          tofu -chdir="infra/$ROOT" plan -input=false -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
+          tofu -chdir="infra/$ROOT" plan -input=false -concise -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
             | sed -E "$LOG_FILTER"
 
       - *summarise
@@ -489,16 +541,27 @@ jobs:
           fi
 
       # Runs whatever happened above, so the runner's rule never outlives the
-      # job. The vault is left with the rules it had before.
+      # job. The step fails unless the rule is gone and the vault has as many
+      # rules as before the run.
       - &firewall-remove
         name: Remove the runner from the Key Vault firewall
+        id: firewall-remove
         if: always() && env.RUNNER_RULE_ADDED == 'true'
         run: |
           az keyvault network-rule remove --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
             --ip-address "$RUNNER_IP/32" --only-show-errors -o none 2>&1 | sed -E "$LOG_FILTER"
-          count=$(az keyvault show --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
-            --query 'length(properties.networkAcls.ipRules || `[]`)' -o tsv 2> >(sed -E "$LOG_FILTER" >&2))
-          echo "Key Vault IP rules after the run: $count"
+          after=$(az keyvault show --subscription "$ARM_SUBSCRIPTION_ID" -n "$TF_VAR_key_vault_name" \
+            --query 'properties.networkAcls.ipRules[].value || `[]`' -o json 2> >(sed -E "$LOG_FILTER" >&2))
+          count=$(jq length <<<"$after")
+          echo "Key Vault IP rules after the run: $count, before: $RULES_BEFORE"
+          if jq -e --arg ip "$RUNNER_IP" 'any(. == $ip or . == "\($ip)/32")' <<<"$after" >/dev/null; then
+            echo "The runner's rule is still on the vault. Remove it by hand."
+            exit 1
+          fi
+          if [ "$count" != "$RULES_BEFORE" ]; then
+            echo "The vault has a different number of IP rules than before the run."
+            exit 1
+          fi
 
   # The second infra approval starts this job. It plans again on its own runner
   # and applies that plan only if its actions match the reviewed plan's, so
@@ -509,12 +572,18 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.changes.outputs.persistent == 'true'
     runs-on: ubuntu-latest
     environment: infra
+    concurrency: *persistent-concurrency
+    strategy:
+      matrix:
+        root: [persistent]
     timeout-minutes: 30
     permissions:
       contents: read
       id-token: write # sign in to Azure with OIDC
     env: *tofu-env
     steps:
+      - *head-check
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -528,7 +597,7 @@ jobs:
 
       - name: tofu plan
         run: |
-          tofu -chdir="infra/$ROOT" plan -input=false -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
+          tofu -chdir="infra/$ROOT" plan -input=false -concise -lock-timeout=5m -out="$RUNNER_TEMP/plan.tfplan" 2>&1 \
             | sed -E "$LOG_FILTER"
 
       - *summarise
@@ -547,11 +616,27 @@ jobs:
           echo "The actions match the reviewed plan."
 
       - name: tofu apply
+        id: apply
         run: |
-          tofu -chdir="infra/$ROOT" apply -input=false -lock-timeout=5m "$RUNNER_TEMP/plan.tfplan" 2>&1 \
+          tofu -chdir="infra/$ROOT" apply -input=false -concise -lock-timeout=5m "$RUNNER_TEMP/plan.tfplan" 2>&1 \
             | sed -E "$LOG_FILTER"
 
       - *firewall-remove
+
+      # The apply saved the refreshed vault, runner rule included, to state.
+      # The removal above happens outside OpenTofu, so without this every pull
+      # request plan, which doesn't refresh, would show a false change to the
+      # firewall. The vault's settings are management plane, so this needs no
+      # firewall rule.
+      - name: Drop the runner's rule from state
+        if: >-
+          always() && env.RUNNER_RULE_ADDED == 'true'
+          && (steps.apply.outcome == 'success' || steps.apply.outcome == 'failure')
+          && steps.firewall-remove.outcome == 'success'
+        run: |
+          TF_VAR_key_vault_allowed_ip_ranges=$KEY_VAULT_ALLOWED_IP_RANGES \
+            tofu -chdir="infra/$ROOT" apply -refresh-only -target=module.keyvault.azurerm_key_vault.this \
+            -auto-approve -input=false -concise -lock-timeout=5m 2>&1 | sed -E "$LOG_FILTER"
 
   # The required check (D6). It runs even when the other jobs fail or are
   # skipped, and each job must have passed when it had work to do and been

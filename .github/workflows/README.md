@@ -42,14 +42,20 @@ A push to main that changes `persistent`, or a manual run on main, applies it as
 behind two approvals in the `infra` environment. The first starts a refreshed plan, shown on its
 job page. The second starts the apply, which plans again and stops unless its actions match the
 reviewed plan. Both jobs let the runner's IP through the Key Vault firewall and remove it at the
-end. They also stop on any change to `module.github_oidc` or the identity group, which CI can't
-write. Apply those by hand. CI never applies `platform`.
+end. They stop first if `KEY_VAULT_ALLOWED_IP_RANGES` is empty or differs from the vault's rules.
+They also stop on any change to `module.github_oidc` or the identity group, which CI can't write.
+Apply those by hand. CI never applies `platform`. Only one review or apply runs at a time, and only
+for the commit at the head of main. To apply after main has moved on, start a manual run.
 
-It runs on every pull request with no paths filter, so the `infra-gate` job reports on each one and
-can be a required check. Every value comes from a repository secret, so the public log masks it.
-All tofu output goes through the same GUID and IPv4 filter as the comment before it reaches the
-log, and the plan file never leaves the runner. The raw plan is only available by running it
-locally. OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are
-pinned by version and SHA256.
+The workflow runs on every pull request with no paths filter, so the `infra-gate` job reports on
+each one and can be a required check. Every value comes from a repository secret, so the public log
+masks it. The plan, review and apply jobs send their tofu output and the firewall steps' az output
+through the same filter as the comment. It masks GUIDs, long base64 and hex IDs, and IPv4
+addresses. The check job's fmt and validate output isn't filtered, since it only echoes committed
+code. Errors from azure/login itself, with their trace and correlation IDs, can't be filtered. The
+plan file never leaves the runner, so the raw plan is only available by running it locally.
+
+OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are pinned by
+version and SHA256.
 
 GitHub only runs `.yml` and `.yaml` files here, so Actions ignores this README.
