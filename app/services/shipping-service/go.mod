@@ -1,6 +1,6 @@
 module github.com/CoderCo-Learning/ecs-v3/services/shipping-service
 
-go 1.22
+go 1.27
 
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.8.2

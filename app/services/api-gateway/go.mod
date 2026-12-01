@@ -1,6 +1,6 @@
 module github.com/CoderCo-Learning/ecs-v3/services/api-gateway
 
-go 1.22
+go 1.27
 
 require (
 	github.com/alicebob/miniredis/v2 v2.40.0
