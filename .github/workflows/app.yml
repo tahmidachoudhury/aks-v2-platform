@@ -172,19 +172,26 @@ jobs:
           tar xzf trivy.tar.gz -C trivy-bin trivy
           echo "$PWD/trivy-bin" >> "$GITHUB_PATH"
 
-      # Every finding at every severity goes to code scanning. Findings never
-      # fail this step; the gate below decides.
+      # The full report, every finding at every severity, for code scanning.
+      # Findings never fail this step; the gate decides.
       - name: Scan the image to SARIF
+        id: sarif
         run: trivy image --format sarif --output "$RUNNER_TEMP/trivy.sarif" "$IMAGE"
 
+      - name: Fail on fixable HIGH or CRITICAL findings
+        run: trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"
+
+      # Runs after the gate, and even when the gate fails, so the findings
+      # behind a failure reach code scanning. An upload error never hides the
+      # gate's result. A fork's token is read-only, so fork pull requests skip
+      # the upload. Any later step keeps the default condition, so a failed
+      # gate skips it.
       - name: Upload the scan to code scanning
+        if: ${{ !cancelled() && steps.sarif.outcome == 'success' && github.event.pull_request.head.repo.fork != true }}
         uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
           sarif_file: ${{ runner.temp }}/trivy.sarif
           category: trivy-${{ matrix.service }}
-
-      - name: Fail on fixable HIGH or CRITICAL findings
-        run: trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"
 
   # The required check. It runs even when the other jobs fail or are skipped.
   # It passes when changes passed and build passed, or build was skipped
