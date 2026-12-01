@@ -1,0 +1,102 @@
+# Builds every kustomization that isn't a Component and renders the argocd/apps
+# chart, then checks the output with kubeconform against the Kubernetes schemas
+# and the CRDs catalog. It runs on every pull request with no paths filter (D6),
+# so manifests-gate reports on each one and the ruleset can require it (P8-07).
+# It needs no Azure identity.
+name: manifests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - "k8s/**"
+      - "argocd/**"
+      - ".github/workflows/manifests.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Release binaries, checked against the SHA256 each project publishes, as
+      # for Trivy (D8). Bump a version and its checksum together.
+      KUSTOMIZE_VERSION: v5.8.3
+      KUSTOMIZE_SHA256: cb9e31198d3f63b44848bd0afc4c8efc56e6cfef9c93a4a39a211940e6decd61
+      KUBECONFORM_VERSION: v0.8.0
+      KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+      HELM_VERSION: v4.3.2
+      HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+      CRDS_CATALOG: https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install kustomize, kubeconform and helm
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -sSfL -o kustomize.tar.gz "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+          curl -sSfL -o kubeconform.tar.gz "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          curl -sSfL -o helm.tar.gz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          printf '%s  %s\n' \
+            "$KUSTOMIZE_SHA256" kustomize.tar.gz \
+            "$KUBECONFORM_SHA256" kubeconform.tar.gz \
+            "$HELM_SHA256" helm.tar.gz | sha256sum -c -
+          mkdir bin kubeconform-cache
+          tar xzf kustomize.tar.gz -C bin kustomize
+          tar xzf kubeconform.tar.gz -C bin kubeconform
+          tar xzf helm.tar.gz -C bin --strip-components 1 linux-amd64/helm
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+
+      # Each kustomization is checked on its own, so the log names the one that
+      # failed, and every one runs before the step fails. Components build only
+      # inside the bases that list them. Schemas are fetched once into the cache.
+      - name: Validate every kustomization
+        run: |
+          status=0
+          for file in $(git ls-files ':(glob)**/kustomization.yaml' ':(glob)**/kustomization.yml' ':(glob)**/Kustomization'); do
+            dir=$(dirname "$file")
+            if grep -q '^kind: Component$' "$file"; then
+              echo "== $dir: Component, built by the bases that use it"
+              continue
+            fi
+            echo "== $dir"
+            kustomize build "$dir" \
+              | kubeconform -strict -summary -cache "$RUNNER_TEMP/kubeconform-cache" \
+                  -schema-location default -schema-location "$CRDS_CATALOG" - \
+              || status=1
+          done
+          exit $status
+
+      - name: Validate the argocd/apps chart
+        run: |
+          helm lint argocd/apps -f argocd/apps/values.example.yaml
+          echo "== argocd/apps"
+          helm template root argocd/apps -n argocd -f argocd/apps/values.example.yaml \
+            | kubeconform -strict -summary -cache "$RUNNER_TEMP/kubeconform-cache" \
+                -schema-location default -schema-location "$CRDS_CATALOG" -
+
+  # The required check. It runs even when validate fails or is skipped, and
+  # passes only when validate passed.
+  manifests-gate:
+    name: manifests-gate
+    if: always()
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check validate passed
+        env:
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+        run: |
+          echo "validate: $VALIDATE_RESULT"
+          test "$VALIDATE_RESULT" = success
