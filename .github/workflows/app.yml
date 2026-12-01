@@ -1,0 +1,205 @@
+# Checks, builds and scans each Go service that changed (P8-02, P8-03). The
+# changes job diffs the commit range and lists the app/services folders it
+# touches. Each one gets gofmt, go vet and go test, then a docker build, and a
+# Trivy scan that fails on fixable HIGH or CRITICAL findings (D7). A change to
+# this file, or a manual run, builds every service. The workflow runs on every
+# pull request with no paths filter (D6), so app-gate reports on each one and
+# the ruleset can require it. Images load into the runner and go nowhere else.
+name: app
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - "app/services/**"
+      - ".github/workflows/app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer commit on a pull request cancels the older run. Each push to main
+# runs to the end, because the next push diffs only its own commits and would
+# not rebuild what a cancelled run skipped.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Test on the Go version in go.mod, which the Dockerfiles build with, and
+  # fail rather than download a newer toolchain.
+  GOTOOLCHAIN: local
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      services: ${{ steps.diff.outputs.services }}
+      any: ${{ steps.diff.outputs.any }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A pull request diffs its head against the merge base with its base
+      # branch. A push diffs before..after. When before is all zeros or no
+      # longer exists, as after a force push, there is no range to trust, so
+      # every service builds rather than risk missing one.
+      - name: List the services that changed
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          all=$(for dir in app/services/*/; do basename "$dir"; done)
+          range=
+          case "$EVENT" in
+            pull_request)
+              range="$BASE_SHA...$HEAD_SHA" ;;
+            push)
+              if [[ ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                range="$BEFORE..$AFTER"
+              fi ;;
+          esac
+
+          if [ -z "$range" ]; then
+            echo "No commit range for this $EVENT, so every service builds."
+            changed=$all
+          else
+            files=$(git diff --name-only "$range")
+            if grep -qxF .github/workflows/app.yml <<<"$files"; then
+              echo "app.yml changed in $range, so every service builds."
+              changed=$all
+            else
+              changed=$(grep -o '^app/services/[^/]*/' <<<"$files" | cut -d/ -f3 | sort -u || true)
+            fi
+          fi
+
+          # A service deleted in the range has nothing left to build.
+          services=$(for svc in $changed; do
+            if [ -f "app/services/$svc/Dockerfile" ]; then echo "$svc"; fi
+          done | jq -Rnc '[inputs]')
+          echo "Services to build: $services"
+          echo "services=$services" >> "$GITHUB_OUTPUT"
+          if [ "$services" = "[]" ]; then
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: build (${{ matrix.service }})
+    needs: changes
+    if: needs.changes.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write # upload the Trivy SARIF to code scanning
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    env:
+      SERVICE: ${{ matrix.service }}
+    defaults:
+      run:
+        working-directory: app/services/${{ matrix.service }}
+    steps:
+      # The full history, so the image tag can name the last commit that
+      # touched the service.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: app/services/${{ matrix.service }}/go.mod
+          cache: true
+          cache-dependency-path: app/services/${{ matrix.service }}/go.sum
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Run gofmt -w on these files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -race ./...
+
+      # The tag is the last commit that touched the service, cut to 12
+      # characters, as make images tags it (D5).
+      - name: Build the image
+        run: |
+          tag=$(git log -1 --format=%H -- . | cut -c1-12)
+          docker buildx build --platform linux/amd64 --load -t "$SERVICE:$tag" .
+          echo "IMAGE=$SERVICE:$tag" >> "$GITHUB_ENV"
+
+      # A release binary checked against the SHA256 the project publishes, not
+      # trivy-action, whose tags were compromised in March 2026 (D8). Bump the
+      # version and its checksum together. The env sits on this step only,
+      # because Trivy reads any TRIVY_* variable as a flag.
+      - name: Install Trivy
+        working-directory: ${{ runner.temp }}
+        env:
+          TRIVY_VERSION: 0.76.2
+          TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+        run: |
+          curl -sSfL -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  trivy.tar.gz" | sha256sum -c -
+          mkdir trivy-bin
+          tar xzf trivy.tar.gz -C trivy-bin trivy
+          echo "$PWD/trivy-bin" >> "$GITHUB_PATH"
+
+      # Every finding at every severity goes to code scanning. Findings never
+      # fail this step; the gate below decides.
+      - name: Scan the image to SARIF
+        run: trivy image --format sarif --output "$RUNNER_TEMP/trivy.sarif" "$IMAGE"
+
+      - name: Upload the scan to code scanning
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: ${{ runner.temp }}/trivy.sarif
+          category: trivy-${{ matrix.service }}
+
+      - name: Fail on fixable HIGH or CRITICAL findings
+        run: trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"
+
+  # The required check. It runs even when the other jobs fail or are skipped.
+  # It passes when changes passed and build passed, or build was skipped
+  # because no service changed.
+  app-gate:
+    name: app-gate
+    if: always()
+    needs: [changes, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check changes and build passed
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          ANY: ${{ needs.changes.outputs.any }}
+        run: |
+          echo "changes: $CHANGES_RESULT, services changed: ${ANY:-unknown}, build: $BUILD_RESULT"
+          test "$CHANGES_RESULT" = success
+          if [ "$ANY" = true ]; then
+            test "$BUILD_RESULT" = success
+          else
+            test "$BUILD_RESULT" = skipped
+          fi
