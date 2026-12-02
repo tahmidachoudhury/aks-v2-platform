@@ -49,7 +49,7 @@ module "keyvault" {
   # catalogue. Bump a number to rotate that secret. See the module README.
   generated_secrets = {
     postgres-password       = 2
-    jwt-secret              = 1
+    jwt-secret              = 2
     shipping-webhook-secret = 2
     redis-password          = 1
     admin-password          = 1
