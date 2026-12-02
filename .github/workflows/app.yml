@@ -353,6 +353,12 @@ jobs:
       && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # A push run and a manual run on the same commit share a bump branch, so
+    # they take turns rather than race on it. Keyed by commit, so a bump for
+    # another commit, which may pin other services, never waits or is replaced.
+    concurrency:
+      group: ${{ github.workflow }}-bump-${{ github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write # sign in to Azure as id-gh-app to read the tags in ACR
@@ -406,9 +412,14 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$ACR_NAME" =~ ^[a-z0-9]{5,50}$ ]] || { echo "The ACR_NAME secret is not a registry name." >&2; exit 1; }
+          services=$(jq -r '.[]' <<<"$SERVICES")
           repos=$(az acr repository list --name "$ACR_NAME" -o tsv)
           : > "$RUNNER_TEMP/pins"
           unpinned=
+          # The files last a day, so a re-run after that finds none at all.
+          if [ -z "$(ls -A "$RUNNER_TEMP/pushed" 2>/dev/null)" ]; then
+            echo "::error::No push passed in this run, or its pushed-* artifacts have expired (they last a day). A manual run on main rebuilds and pins every service."
+          fi
           while IFS= read -r svc; do
             if [ ! -f "$RUNNER_TEMP/pushed/$svc" ]; then
               echo "::error::$svc: its push didn't pass in this run, so it isn't pinned."
@@ -431,7 +442,7 @@ jobs:
               continue
             fi
             printf '%s %s\n' "$tag" "$svc" >> "$RUNNER_TEMP/pins"
-          done < <(jq -r '.[]' <<<"$SERVICES")
+          done <<<"$services"
           echo "UNPINNED=${unpinned# }" >> "$GITHUB_ENV"
 
       # The same edit as make pin-images, for the chosen services only: sed
@@ -479,6 +490,14 @@ jobs:
       # or, if that one merged or closed, opens a new one. The commit is the
       # App's bot user's, so the history shows who made it. gh pr merge --auto
       # merges at once if the checks have already passed.
+      #
+      # The step only ever touches a pull request the App opened from this
+      # repo. Anyone can open a fork pull request from a branch with the same
+      # name, and a same-repo one by someone else would be overwritten by the
+      # force-push, so the step stops before pushing. An open bump pull request
+      # from an older run that edits the same overlays will conflict or pin an
+      # older tag, so the step names it and the job fails after the new one
+      # opens.
       - name: Open the bump pull request
         if: steps.pin.outputs.changed == 'true'
         env:
@@ -489,10 +508,12 @@ jobs:
           set -euo pipefail
           branch=ci/bump-${GITHUB_SHA::12}
           bot="${APP_SLUG}[bot]"
+          author="app/$APP_SLUG" # how gh names an App that authored a pull request
           bot_id=$(gh api "users/$bot" --jq .id)
-          pinned=$(git diff --name-only -- k8s/apps | while IFS= read -r file; do
+          files=$(git diff --name-only -- k8s/apps)
+          pinned=$(while IFS= read -r file; do
             printf '%s: %s\n' "$(cut -d/ -f3 <<<"$file")" "$(sed -n 's/^    newTag: //p' "$file")"
-          done)
+          done <<<"$files")
           count=$(grep -c . <<<"$pinned")
           if [ "$count" -eq 1 ]; then
             title="chore(k8s): bump ${pinned/: / to }"
@@ -501,13 +522,34 @@ jobs:
           fi
           body=$(printf 'Pins the tags that main pushed to ACR in %s.\n\n%s\n' "$RUN_URL" "$pinned")
 
+          open_prs=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 200 \
+            --json url,headRefName,isCrossRepository,author,files)
+          forks=$(jq -r --arg b "$branch" '.[] | select(.headRefName == $b and .isCrossRepository) | .url' <<<"$open_prs")
+          if [ -n "$forks" ]; then
+            echo "::warning::Ignoring fork pull requests from a branch named $branch: $forks"
+          fi
+          foreign=$(jq -r --arg b "$branch" --arg author "$author" '.[]
+            | select(.headRefName == $b and .isCrossRepository == false and .author.login != $author)
+            | .url' <<<"$open_prs")
+          if [ -n "$foreign" ]; then
+            echo "::error::$branch already has an open pull request the bump App didn't open: $foreign. Left untouched; close it, then re-run this job."
+            exit 1
+          fi
+          url=$(jq -r --arg b "$branch" --arg author "$author" '[.[]
+            | select(.headRefName == $b and .isCrossRepository == false and .author.login == $author)][0].url
+            // empty' <<<"$open_prs")
+          older=$(jq -r --arg b "$branch" --arg author "$author" --arg files "$files" '
+            ($files | split("\n")) as $f | .[]
+            | select(.isCrossRepository == false and .author.login == $author)
+            | select(.headRefName | startswith("ci/bump-")) | select(.headRefName != $b)
+            | select(any(.files[]?.path; IN($f[]))) | .url' <<<"$open_prs")
+
           git add -- k8s/apps
           git -c user.name="$bot" -c user.email="$bot_id+$bot@users.noreply.github.com" \
             commit -q -m "$title" -m "$body"
           git push --force "https://x-access-token:$GH_TOKEN@${GITHUB_SERVER_URL#https://}/$GITHUB_REPOSITORY.git" \
             "HEAD:refs/heads/$branch"
 
-          url=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json url --jq '.[0].url // empty')
           if [ -z "$url" ]; then
             url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body "$body")
           else
@@ -517,10 +559,20 @@ jobs:
           gh pr merge "$url" --repo "$GITHUB_REPOSITORY" --auto --merge
           echo "$url merges once its gates pass."
 
-      - name: Fail if a service wasn't pinned
-        if: env.UNPINNED != ''
+          if [ -n "$older" ]; then
+            echo "::error::Older bump pull requests edit the same overlays and will conflict or pin an older tag. Close them: $(tr '\n' ' ' <<<"$older")"
+            echo "OLDER_BUMPS=$(tr '\n' ' ' <<<"$older")" >> "$GITHUB_ENV"
+          fi
+
+      - name: Fail if a service wasn't pinned or an older bump is open
+        if: env.UNPINNED != '' || env.OLDER_BUMPS != ''
         run: |
-          echo "::error::Not pinned: $UNPINNED. Fix the cause, then use Re-run failed jobs."
+          if [ -n "$UNPINNED" ]; then
+            echo "::error::Not pinned: $UNPINNED. Fix the cause, then use Re-run failed jobs."
+          fi
+          if [ -n "$OLDER_BUMPS" ]; then
+            echo "::error::Close the older bump pull requests: $OLDER_BUMPS"
+          fi
           exit 1
 
   # The required check. It runs even when the other jobs fail or are skipped.
