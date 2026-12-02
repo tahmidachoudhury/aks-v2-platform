@@ -66,7 +66,7 @@ psql reads the password from `/etc/postgres-credentials/password` inside the pod
 
 Next morning there is nothing to do: the new cluster starts from empty disks and reads the current values. Mid-day, the order matters. The server takes the new password first, then the services. Every copy, the server's in `data` and the services' in `apps`, syncs only on `force-sync`, so nothing moves to a new password until you say, and in this order.
 
-1. **Change the value in Key Vault.** Bump the secret's number in `generated_secrets` in `infra/persistent/main.tf` and apply persistent ([keyvault](../../infra/modules/keyvault/README.md#rotate-a-secret)). Tahmid runs the apply.
+1. **Change the value in Key Vault.** Bump the secret's number in `generated_secrets` in `infra/persistent/main.tf` and apply persistent ([keyvault](../../infra/modules/keyvault/README.md#rotate-a-secret)). Merging the change to main does that: `infra.yml` applies persistent after two approvals in the `infra` environment ([workflows](../../.github/workflows/README.md)).
 
 2. **Postgres: give the role the new password.**
 
