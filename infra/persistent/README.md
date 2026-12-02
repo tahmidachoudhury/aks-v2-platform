@@ -6,7 +6,7 @@
 
 - A resource group, `rg-aks-v2-persistent`, in UK South. `prevent_destroy` is set on it, so no plan can delete it by accident.
 - The container registry (P3-10), through [`../modules/acr`](../modules/acr/README.md). Basic SKU, Entra ID access only.
-- The Key Vault and its four app secrets (P3-13), through [`../modules/keyvault`](../modules/keyvault/README.md). Secret values never reach state.
+- The Key Vault and its five app secrets (P3-13, P9-12), through [`../modules/keyvault`](../modules/keyvault/README.md). Secret values never reach state.
 - The public DNS zone `azure.order-fulfilment.tahmidchoudhury.uk` (P3-15), through [`../modules/dns`](../modules/dns/README.md). Its delegation from the parent zone is a manual step described there.
 - Traefik's public IP, `pip-aks-v2-ingress`, Standard and zone-redundant, in its own group `rg-aks-v2-ingress` (P4-03). Both have `prevent_destroy`. The A records in the zone point at it overnight too, so a released address could be taken by someone else and serve our names. Platform grants the cluster identity Network Contributor on the group each morning. See [Ingress public IP](../platform/README.md#ingress-public-ip).
 - The GitHub Actions identities `id-gh-infra`, `id-gh-infra-plan` and `id-gh-app` (P3-21), through [`../modules/github-oidc`](../modules/github-oidc/README.md). They sign in with OIDC and have no client secret. Their client IDs are in GitHub repository secrets, so they must not change. They sit in a second group, `rg-aks-v2-identity`, also with `prevent_destroy`. CI has no write role on that group, so it can't add federated credentials to its own identities.
