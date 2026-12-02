@@ -78,7 +78,7 @@ The root's chart checks the shape of every value before it renders: a GUID for e
 
 ## Images
 
-On main, `app.yml` builds each changed service, scans it with Trivy and pushes it to ACR. Its `bump` job then opens a pull request that pins the new tag in the service's dev overlay, and the pull request merges itself once its gates pass ([workflows](../../.github/workflows/README.md)).
+On main, `app.yml` builds each changed service, scans it with Trivy and pushes it to ACR. Its `bump` job then opens a pull request that pins the new tag in the service's dev overlay. The pull request merges itself once its gates pass ([workflows](../../.github/workflows/README.md)).
 
 `make images` is break-glass only. Its image skips the Trivy gate, and since it uses the same tag, CI later finds that tag already in ACR, so the scanned image never ships. It builds each service with `az acr build` from `app/services/<service>`, for `linux/amd64`. ACR runs the build, so you need no local Docker.
 

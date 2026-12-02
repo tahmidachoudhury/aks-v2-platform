@@ -26,15 +26,22 @@ workflows, so its gates would never report. The bump pull request goes through t
 other and merges once its gates pass. It touches only `k8s/`, so its merge doesn't start `app.yml`
 again, and Argo CD syncs only the Applications whose overlay changed.
 
-A service whose push failed, or whose tag isn't in ACR, isn't pinned and turns the run red, but the
-others are still pinned. A tag older than main's latest commit to its service is skipped, since
-that commit's run pins its own. If every overlay already pins its tag, no pull request opens. A
-re-run rebuilds `ci/bump-<sha>` from main as it is now and updates its open pull request, or opens
-a new one.
+A service isn't pinned if its push failed, its tag isn't in ACR, or its overlay doesn't hold
+exactly one `newTag` line. Each case turns the run red, but the others are still pinned. The job
+skips a tag older than main's latest commit to its service, since that commit's run pins its own.
+If every overlay already pins its tag, no pull request opens. A re-run rebuilds `ci/bump-<sha>`
+from main as it is now and updates its open pull request, or opens a new one. Bumps for the same
+commit, such as a push run and a manual run, take turns. The `pushed-*` artifacts that tell `bump`
+what to pin last a day. After that, a re-run pins nothing, so start a manual run on main instead.
+
+The job only touches a pull request the App opened from this repo. It ignores a fork pull request
+from a branch with the same name. If someone else has an open pull request on `ci/bump-<sha>`, the
+job fails without pushing, so close that pull request and re-run the job.
 
 Two runs that pin the same service before either bump merges open two pull requests that edit the
-same line, and whichever merges second conflicts. Close the older one. If the newer one is stuck,
-re-run its run's `bump` job within a day, while the run's artifacts last.
+same line. The newer run still opens its pull request, then names the older one and fails, so the
+run turns red. Close the older pull request. If it merged first, the newer one conflicts: re-run its
+`bump` job within a day to rebuild it from main.
 
 A change to `app.yml`, or a manual run, builds every service. The workflow runs on every pull
 request with no paths filter, so its `app-gate` job reports on each one and is a required
@@ -89,5 +96,28 @@ plan file never leaves the runner, so the raw plan is only available by running 
 
 OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are pinned by
 version and SHA256.
+
+## The bump App
+
+The `bump` job commits and opens pull requests as the GitHub App `aks-v2-bump-tahmidachoudhury`.
+It is installed on this repo only, with contents and pull requests read and write, and metadata
+read. Two repository secrets hold it:
+
+| Secret | Value |
+| --- | --- |
+| `BUMP_APP_ID` | The App ID. The job passes it as `client-id`, which GitHub accepts |
+| `BUMP_APP_PRIVATE_KEY` | A private key generated on the App's page |
+
+The key doesn't expire. To rotate it, generate a new key on the App's page and store it:
+
+```sh
+gh secret set BUMP_APP_PRIVATE_KEY -R tahmidachoudhury/aks-v2-platform < key.pem
+```
+
+Then delete the old key on the App's page and delete `key.pem`.
+
+Both are repository secrets, so any workflow run by a pull request from a branch in this repo can
+read them, not just main. Fork pull requests get no secrets. Moving them to an environment that
+only main can use is a follow-up.
 
 GitHub only runs `.yml` and `.yaml` files here, so Actions ignores this README.
