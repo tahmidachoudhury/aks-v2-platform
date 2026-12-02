@@ -1,0 +1,90 @@
+# gitleaks config for the P9-10 audit (#95). See docs/drills.md for the
+# pinned version, the command and the results.
+#
+# It keeps every default rule and adds three rules of its own. The default
+# rules look for known token formats and high-entropy strings, so they miss
+# short, readable passwords such as the docker compose ones. The three rules
+# below catch any literal value given to a PASSWORD or SECRET variable, to a
+# SharedAccessKey, or as the password in a connection URL.
+#
+# Each allowlist entry names one known local or test value, the rule it may
+# match and the files it may appear in. Nothing else is allowed. A real
+# secret must never be added here: rotate it and remove it from history.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "hardcoded-credential"
+description = "Literal value assigned to a PASSWORD or SECRET variable"
+regex = '''\b[A-Z][A-Z0-9_]*(?:PASSWORD|SECRET)[A-Z0-9_]*(?:\s*[:=]|["']\s*[:=,])\s*["']?([^\s"',;{}$<>()\[\]]{3,})'''
+keywords = ["password", "secret"]
+
+[[rules]]
+id = "servicebus-shared-access-key"
+description = "SharedAccessKey in a Service Bus connection string"
+regex = '''SharedAccessKey=([^;"'\s<>{}$]{3,})'''
+keywords = ["sharedaccesskey="]
+
+[[rules]]
+id = "connection-url-password"
+description = "Password in the user info of a connection URL"
+regex = '''\b[a-z][a-z0-9+.-]*://[^:/\s@"']+:([^@/\s"'<>{}$]{3,})@'''
+keywords = ["://"]
+
+# The Service Bus emulator's documented placeholder key. The emulator accepts
+# any key, and the placeholder can never be a real one, so it is allowed
+# everywhere.
+[[allowlists]]
+description = "Service Bus emulator placeholder key"
+targetRules = ["servicebus-shared-access-key"]
+regexes = ['''^SAS_KEY_VALUE$''']
+
+[[allowlists]]
+description = "Compose Postgres password, local containers only"
+targetRules = ["hardcoded-credential", "connection-url-password"]
+condition = "AND"
+paths = ['''^app/docker-compose\.yml$''']
+regexes = ['''^localdev$''']
+
+[[allowlists]]
+description = "Compose SQL Edge password for the Service Bus emulator, local only"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^app/docker-compose\.yml$''']
+regexes = ['''^LocalDev-Passw0rd$''']
+
+[[allowlists]]
+description = "Compose JWT_SECRET, signs tokens for the local stack only"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^app/docker-compose\.yml$''']
+regexes = ['''^local-dev-secret$''']
+
+[[allowlists]]
+description = "Compose SHIPPING_WEBHOOK_SECRET, local stack only"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^app/docker-compose\.yml$''']
+regexes = ['''^local-webhook-secret$''']
+
+[[allowlists]]
+description = "LocalStack AWS key from the original compose, before the Service Bus swap"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^app/docker-compose\.yml$''']
+regexes = ['''^test$''']
+
+[[allowlists]]
+description = "Unit test connection strings point at 127.0.0.1:1 or the emulator"
+targetRules = ["servicebus-shared-access-key"]
+condition = "AND"
+paths = ['''^app/services/[a-z-]+/main_test\.go$''']
+regexes = ['''^(test|key)$''']
+
+[[allowlists]]
+description = "Public JWT_SECRET default removed by #125, rejected since d7c34b3"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^app/services/api-gateway/main\.go$''']
+regexes = ['''^change-me-in-production$''']
