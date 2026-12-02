@@ -52,6 +52,7 @@ module "keyvault" {
     jwt-secret              = 1
     shipping-webhook-secret = 2
     redis-password          = 1
+    admin-password          = 1
   }
 
   # Everyone who applies: the operators by hand and CI's infra identity.
