@@ -52,6 +52,7 @@ Bump its number in `generated_secrets` in [`../../persistent/main.tf`](../../per
 That is a hard cut, not a zero-downtime rotation. It is fine for `jwt-secret`, which only invalidates sessions. It breaks anything that holds the old value until it changes too:
 
 - `postgres-password` and `redis-password`: between the server taking the new password and the services restarting with it, new connections fail. The data runbook keeps that window to a few minutes.
+- `admin-password` (P9-12): admin tokens already issued keep working for up to 24 hours. After a leak, bump `jwt-secret` as well, so the new signing key ends every token.
 - `shipping-webhook-secret`: carriers keep sending the old value.
 
 A zero-downtime rotation, as [Secrets delivery](../../../docs/architecture-decisions.md#secrets-delivery) describes, needs two secrets at once (for example `postgres-password-a` and `-b` with a second DB role). This module generates one value per name, so add the second name to `generated_secrets`, move the consumers over, then remove the old one. P9-08 tests this.

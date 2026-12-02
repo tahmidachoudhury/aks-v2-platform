@@ -25,7 +25,7 @@ Each file writes its selectors out. Kustomize's `labels` with `includeSelectors`
 
 | Service | Port | Replicas | Identity | Secret keys | Postgres |
 | --- | --- | --- | --- | --- | --- |
-| api-gateway | 8080 | 2 to 4 | none | `JWT_SECRET`; `REDIS_URL` | no |
+| api-gateway | 8080 | 2 to 4 | none | `JWT_SECRET`, `ADMIN_PASSWORD`; `REDIS_URL` | no |
 | order-service | 8081 | 2 to 3 | `id-order-service`, Service Bus Data Sender | `PGPASSWORD` | yes |
 | inventory-service | 8082 | 2 to 3 | none | `PGPASSWORD` | yes |
 | payment-service | 8083 | 2 to 3 | `id-payment-service`, Service Bus Data Sender | `PGPASSWORD` | yes |
@@ -37,7 +37,64 @@ Each file writes its selectors out. Kustomize's `labels` with `includeSelectors`
 
 The replica ranges are the [Autoscaling](../../docs/architecture-decisions.md#autoscaling) minimums and maximums. See [Autoscaling](#autoscaling). The worker has no Service, since nothing calls it. The scheduler has a headless one only because a StatefulSet needs a governing Service. Each base's `config.env` holds the non-secret settings. It becomes a ConfigMap with a hash suffix, so an edit rolls the pods. Service URLs use the Service names in `apps`, such as `http://order-service:8081`.
 
-`ADMIN_EMAILS` is unset on api-gateway on purpose. Login checks no password, so anyone who knows an admin email would get an admin token ([service catalogue](../../docs/service-catalogue.md#api-gateway)).
+## Admin login
+
+The dashboard UI logs in as `admin@platform.local` and asks for the admin password. The gateway gives an email in `ADMIN_EMAILS` role `admin` only with `ADMIN_PASSWORD`. Any other password gets 401 ([service catalogue](../../docs/service-catalogue.md#api-gateway)). The ExternalSecret copies `ADMIN_PASSWORD` from the Key Vault secret `admin-password`.
+
+To read the password, set `SUB` as in [Proving it](#proving-it). Run this from an IP the vault firewall lets in. It copies the password to the clipboard and prints nothing:
+
+```bash
+VAULT=$(tofu -chdir=infra/persistent output -raw key_vault_name)
+az keyvault secret show --subscription "$SUB" --vault-name "$VAULT" -n admin-password --query value -o tsv | tr -d '\n' | pbcopy
+```
+
+P9-12 lands in three pull requests, merged in this order. Approve a persistent apply only when its refreshed plan is exactly the one named here. Anything more, reject it.
+
+**1. P9-12a** adds `admin-password` to `generated_secrets` in persistent. Approve its apply only on exactly one create, `module.keyvault.azurerm_key_vault_secret.generated["admin-password"]`. The apply must have run before P9-12b merges, because P9-12b's ExternalSecret maps that secret. If the vault lacks it:
+
+- On a live cluster, the `api-gateway` ExternalSecret errors and stops refreshing. The Secret keeps its old values, and no rotation reaches it, `JWT_SECRET` included.
+- On a fresh cluster, ESO builds no `api-gateway` Secret at all, so the gateway pods stop at `CreateContainerConfigError`.
+
+**2. P9-12b** ships the gateway that checks the password, the ExternalSecret key, and the dashboard's login form and escaping. `ADMIN_EMAILS` stays unset, so no one gets admin yet. Its merge builds two images. The XSS fix is in dashboard-api's, which can fail to build while the gateway's bump still lands. So before merging P9-12c, check both services. The tag is the last commit on main that touched the service, cut to 12 characters, as CI builds it:
+
+```bash
+CTX=aks-v2-platform
+git fetch -q origin
+for svc in api-gateway dashboard-api; do
+  want=$(git log -1 --format=%H origin/main -- app/services/$svc | cut -c1-12)
+  pinned=$(git show origin/main:k8s/apps/$svc/overlays/dev/kustomization.yaml | yq '.images[0].newTag')
+  running=$(kubectl --context $CTX -n apps get deploy $svc -o jsonpath='{.spec.template.spec.containers[0].image}')
+  echo "$svc want=$want pinned=$pinned running=${running##*:}"
+  kubectl --context $CTX -n apps rollout status deployment/$svc --timeout=5m
+done
+```
+
+Expect `want`, `pinned` and `running` to match for both, with `want` at or after P9-12b's commit, and both rollouts finished. If dashboard-api's tag is still the old one, its build or bump failed: fix that first.
+
+**3. P9-12c** sets `ADMIN_EMAILS=admin@platform.local` in `api-gateway/base/config.env` and bumps `jwt-secret` in `generated_secrets`. Merging it starts two things: Argo CD syncs the new ConfigMap, which rolls api-gateway, and infra.yml waits for the persistent approvals. Before the first approval, check the rollout has finished and every running pod reads the ConfigMap that has `ADMIN_EMAILS`. The images have no shell, so the check reads the pod spec:
+
+```bash
+CTX=aks-v2-platform
+kubectl --context $CTX -n apps rollout status deployment/api-gateway --timeout=5m
+CM=$(kubectl --context $CTX -n apps get deploy api-gateway -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].configMapRef.name}')
+kubectl --context $CTX -n apps get configmap "$CM" -o jsonpath='{.data.ADMIN_EMAILS}'; echo
+kubectl --context $CTX -n apps get pods -l app.kubernetes.io/name=api-gateway \
+  -o jsonpath='{range .items[*]}{.metadata.name} {.spec.containers[0].envFrom[0].configMapRef.name}{"\n"}{end}'
+```
+
+Expect `admin@platform.local`, and every pod on `$CM`. Only then approve. Otherwise the key rotation could restart pods that still lack `ADMIN_EMAILS`, and they would issue customer tokens for the admin email on the new key.
+
+Approve the apply only on exactly one in-place update, `module.keyvault.azurerm_key_vault_secret.generated["jwt-secret"]`. If #232 (the `postgres-password` bump) has merged but not been applied, the refreshed plan also updates `postgres-password`, which would rotate the database password outside its runbook. Reject that run, apply #232 through [Rotating a password](../data/README.md#rotating-a-password), then re-run P9-12c's infra workflow.
+
+After the apply, skip ESO's hourly wait:
+
+```bash
+kubectl --context $CTX -n apps annotate externalsecret api-gateway force-sync=$(date +%s) --overwrite
+kubectl --context $CTX -n apps wait externalsecret/api-gateway --for=condition=Ready --timeout=2m
+kubectl --context $CTX -n apps rollout status deployment/api-gateway --timeout=5m
+```
+
+Reloader restarts the gateway when the Secret changes, so the new pods sign with the new key. That ends every token issued before it, including any customer token for the admin email. Everyone signs in again, the admin included.
 
 ## The pod shape
 
@@ -100,10 +157,10 @@ Each service's ExternalSecrets read only the Key Vault secrets it uses, through 
 | --- | --- | --- |
 | `<service>-postgres`, for the seven Postgres users | `PGPASSWORD` | On `force-sync` only |
 | `api-gateway-redis` | `REDIS_URL` | On `force-sync` only |
-| `api-gateway` | `JWT_SECRET` | Hourly |
+| `api-gateway` | `JWT_SECRET`, `ADMIN_PASSWORD` | Hourly |
 | `shipping-service` | `SHIPPING_WEBHOOK_SECRET` | Hourly |
 
-The database passwords must reach the server before the services, so their ExternalSecrets use `refreshPolicy: OnChange` with `refreshInterval: "0"`: ESO syncs them once and then only when the object changes, which the `force-sync` annotation does. With the default `Periodic` policy, a zero interval means "never again", and the annotation would do nothing. The order is in [Rotating a password](../data/README.md#rotating-a-password). The JWT key and the webhook secret need nothing else to change first, so they refresh hourly.
+The database passwords must reach the server before the services, so their ExternalSecrets use `refreshPolicy: OnChange` with `refreshInterval: "0"`: ESO syncs them once and then only when the object changes, which the `force-sync` annotation does. With the default `Periodic` policy, a zero interval means "never again", and the annotation would do nothing. The order is in [Rotating a password](../data/README.md#rotating-a-password). The JWT key, the admin password and the webhook secret need nothing else to change first, so they refresh hourly.
 
 - Postgres: `DATABASE_URL` sits in `config.env` with no password: `postgres://app@postgres.data.svc.cluster.local:5432/orders?sslmode=disable`. The ExternalSecret provides `PGPASSWORD` from `postgres-password`. All seven Postgres users import `lib/pq` v1.10.9, which reads `PGPASSWORD` from the environment, then lets the URL override it (`connector.go`, `NewConnector`). A URL with no password keeps the environment's. The migration Job uses the same pattern ([migrations](../migrations/README.md#how-a-run-works)). A password with `@`, `:` or `/` needs no escaping.
 - Redis: go-redis has no environment fallback, so api-gateway's ExternalSecret builds `REDIS_URL` with a template: `redis://:<password>@redis.data.svc.cluster.local:6379/0`. It escapes the password with `urlquery`. The generated secrets are 48 letters and digits today (`infra/modules/keyvault`), so escaping only matters if that changes.
@@ -361,8 +418,8 @@ ORDER=$(curl -s -X POST https://azure.order-fulfilment.tahmidchoudhury.uk/api/or
 echo "order $ORDER"
 
 # payment-service and shipping-service publish too, but only for role admin or
-# service. The gateway issues neither while ADMIN_EMAILS is unset, so call them
-# directly with the headers an internal caller sends.
+# service. The gateway never issues service, and admin only with the admin
+# password, so call them directly with the headers an internal caller sends.
 kubectl --context $CTX -n apps port-forward deploy/payment-service 18083:8083 >/dev/null & PF=$!
 sleep 2
 curl -s -X POST localhost:18083/charge -H 'X-User-Role: service' -H 'X-User-Email: p6@example.com' \
@@ -379,7 +436,7 @@ kill $PF
 kubectl --context $CTX -n apps logs deploy/worker --since=2m | grep -E 'Processing event|Successfully processed'
 ```
 
-Expect `AZURE_AUTHORITY_HOST,AZURE_CLIENT_ID,AZURE_FEDERATED_TOKEN_FILE,AZURE_TENANT_ID` on order, payment, shipping and worker, and nothing on the other five. The mount check shows `/var/run/secrets/azure/tokens` on those four and `/var/run/secrets/kubernetes.io/serviceaccount` on none of the nine. Then expect `own identity` four times, `"servicebus":"ok"` from order-service, an order number, a payment (`completed`, or `failed` one time in ten, which publishes as well), and a shipment with a tracking number. The worker's log then shows `Processing event` and `Successfully processed` for `order.created`, for `payment.completed` or `payment.failed`, and for `shipment.created`: all three publishers sent with their own identities. The direct calls are needed because `X-User-Role` comes from the token, and the gateway issues only `customer` while `ADMIN_EMAILS` is unset, so no request through it may charge or ship. The HTTPS calls need the Ingress from P6-07. Before then, port-forward to api-gateway and use `http://localhost:18080`. The order body follows `createOrder` in `app/services/order-service/main.go`.
+Expect `AZURE_AUTHORITY_HOST,AZURE_CLIENT_ID,AZURE_FEDERATED_TOKEN_FILE,AZURE_TENANT_ID` on order, payment, shipping and worker, and nothing on the other five. The mount check shows `/var/run/secrets/azure/tokens` on those four and `/var/run/secrets/kubernetes.io/serviceaccount` on none of the nine. Then expect `own identity` four times, `"servicebus":"ok"` from order-service, an order number, a payment (`completed`, or `failed` one time in ten, which publishes as well), and a shipment with a tracking number. The worker's log then shows `Processing event` and `Successfully processed` for `order.created`, for `payment.completed` or `payment.failed`, and for `shipment.created`: all three publishers sent with their own identities. The direct calls are needed because `X-User-Role` comes from the token, and a `customer` token through the gateway may not charge or ship. An admin token from the admin password could (P9-12), but the direct calls keep this proof free of it. The HTTPS calls need the Ingress from P6-07. Before then, port-forward to api-gateway and use `http://localhost:18080`. The order body follows `createOrder` in `app/services/order-service/main.go`.
 
 The other five have no token file and no `AZURE_*` variable, so the SDK has nothing to sign in with. The images have no shell, so the check reads the pod spec instead of using exec.
 
@@ -658,6 +715,24 @@ Expect `StatefulSet 1`. The pod count log shows only `0` and `1`, never `2`, eve
 Proven on 25 Nov 2026 under the host rule. The pod count log read `0` twice and `1` 598 times, never `2`. Each minute from 11:29 to 11:33 showed one `expire_reservations` run. The drain of the scheduler's node exited 0. The five's pods from it were `Pending` while it was cordoned and ran again after `uncordon`. The same pod also ran `abandoned_carts` once every 5 minutes from 11:14:49 to 11:59:49, with no duplicate runs. The 11:59:49 run cancelled 699 orders older than 30 minutes, with one cancel line for each.
 
 The drain skips Postgres and Redis. Their budgets are `maxUnavailable: 0` ([data](../data/README.md#scheduling-off-spot-and-safe-to-move)), so `kubectl drain` retries their evictions until `--timeout` and exits 1, and a plain drain fails whenever the scheduler shares a node with either. `--pod-selector` evicts every other pod and leaves those two running on the cordoned node until `uncordon`. The five multi-replica services' pods from that node stay `Pending` until then too, since with it cordoned the node left takes only one pod of each ([Disruption and spread](#disruption-and-spread)). Run this with the five at their minimums, not within the HPA's 300s scale-down window after criterion 12's load test. A service above its minimum can have two pods on the scheduler's node: the drain evicts one, its replacement is `Pending`, the budget allows no more evictions, and the 5m drain exits 1.
+
+**P9-12 (#217): on the public host, the admin email with a wrong password gets no admin token, and the password from Key Vault gets one.**
+
+Run from an IP the vault firewall lets in. The password goes from `az` to `curl` through a pipe, so it is never printed or put on a command line. With the staging certificate, add `-k` to `curl`.
+
+```bash
+HOST=azure.order-fulfilment.tahmidchoudhury.uk
+VAULT=$(tofu -chdir=infra/persistent output -raw key_vault_name)
+# Logs in with the JSON body on stdin and prints the token's role, or the error.
+role() { curl -s -X POST "https://$HOST/auth/login" -H 'Content-Type: application/json' -d @- \
+  | jq -r 'if .token then (.token | split(".")[1] | gsub("-";"+") | gsub("_";"/") | @base64d | fromjson | .role) else .error end'; }
+echo '{"email":"admin@platform.local","password":"wrong"}' | role
+az keyvault secret show --subscription "$SUB" --vault-name "$VAULT" -n admin-password -o json \
+  | jq -c '{email:"admin@platform.local",password:.value}' | role
+echo '{"email":"p9@example.com","password":"x"}' | role
+```
+
+Expect `invalid credentials`, then `admin`, then `customer`. Then open `https://$HOST/`: the dashboard shows a login form, says `Wrong password` for a wrong one, and loads its data with the password from the vault.
 
 ## Validate
 

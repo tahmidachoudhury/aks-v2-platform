@@ -73,6 +73,16 @@
     <div class="container">
         <h1>Order Fulfillment Platform <span class="refresh" onclick="refreshAll()">refresh</span></h1>
 
+        <!-- Shown while there is no admin token. The password never leaves this page except to /auth/login. -->
+        <div class="section" id="login" hidden>
+            <h2>Log in</h2>
+            <form class="form-row" onsubmit="submitLogin(event)">
+                <input type="email" id="login-email" value="admin@platform.local" autocomplete="username" readonly>
+                <input type="password" id="login-password" placeholder="Admin password" autocomplete="current-password" required>
+                <button class="btn btn-primary">Log in</button>
+            </form>
+        </div>
+
         <div class="grid" id="stats"></div>
 
         <div class="tabs">
@@ -183,20 +193,39 @@
         let token = localStorage.getItem('token') || '';
 
         let login = null;
+        let loginDone = null;
 
-        // Log in and save the token. Calls made during a login share it. A
-        // failed login leaves no token.
+        // Show the login form and wait until it has saved an admin token. Calls
+        // made while it waits share one login.
         function logIn() {
-            login = login || fetch(API + '/auth/login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email: 'admin@platform.local', password: 'admin' })
-            })
-            .then(r => r.ok ? r.json() : {})
-            .then(d => { if (d.token) { token = d.token; localStorage.setItem('token', token); } })
-            .catch(() => {})
-            .finally(() => { login = null; });
+            login = login || new Promise(resolve => {
+                loginDone = resolve;
+                document.getElementById('login').hidden = false;
+                document.getElementById('login-password').focus();
+            }).finally(() => { login = null; });
             return login;
+        }
+
+        // The gateway answers a wrong password for the admin email with 401.
+        // Any other failure gets a generic message. The password is not kept.
+        async function submitLogin(e) {
+            e.preventDefault();
+            const password = document.getElementById('login-password');
+            try {
+                const r = await fetch(API + '/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email: document.getElementById('login-email').value, password: password.value })
+                });
+                if (r.status === 401) { toast('Wrong password', true); return; }
+                const d = r.ok ? await r.json() : {};
+                if (!d.token || !isAdmin(d.token)) { toast('Login failed', true); return; }
+                token = d.token;
+                localStorage.setItem('token', token);
+                password.value = '';
+                document.getElementById('login').hidden = true;
+                loginDone();
+            } catch (err) { toast('Login failed', true); }
         }
 
         // The dashboard data is admin only. A saved token without role admin,
@@ -208,7 +237,7 @@
         }
         if (token && !isAdmin(token)) { token = ''; localStorage.removeItem('token'); }
 
-        // Auto-login on load
+        // Ask for the password on load unless a saved admin token is still here
         const loggedIn = token ? Promise.resolve() : logIn();
 
         function headers() {
@@ -249,8 +278,15 @@
             refreshAll();
         }
 
+        // Every value from the server goes into innerHTML through esc, so a
+        // customer_id such as <img src=x onerror=...> shows as text and runs
+        // nothing. ts and money build their own text from a Date or a Number.
+        function esc(v) {
+            return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+        }
+
         function badge(status) {
-            return `<span class="badge badge-${status}">${status}</span>`;
+            return `<span class="badge badge-${esc(status)}">${esc(status)}</span>`;
         }
 
         function ts(s) {
@@ -266,11 +302,11 @@
                 const r = await api('/api/dashboard/summary');
                 const d = await r.json();
                 document.getElementById('stats').innerHTML = `
-                    <div class="card"><div class="card-label">Total Orders</div><div class="card-value blue">${d.orders?.total || 0}</div></div>
-                    <div class="card"><div class="card-label">Today's Orders</div><div class="card-value green">${d.orders?.today || 0}</div></div>
+                    <div class="card"><div class="card-label">Total Orders</div><div class="card-value blue">${esc(d.orders?.total || 0)}</div></div>
+                    <div class="card"><div class="card-label">Today's Orders</div><div class="card-value green">${esc(d.orders?.today || 0)}</div></div>
                     <div class="card"><div class="card-label">Revenue</div><div class="card-value green">${money(d.revenue?.total)}</div></div>
-                    <div class="card"><div class="card-label">Low Stock Alerts</div><div class="card-value ${d.inventory?.low_stock > 0 ? 'red' : 'green'}">${d.inventory?.low_stock || 0}</div></div>
-                    <div class="card"><div class="card-label">Active Shipments</div><div class="card-value orange">${d.shipping?.active_shipments || 0}</div></div>
+                    <div class="card"><div class="card-label">Low Stock Alerts</div><div class="card-value ${d.inventory?.low_stock > 0 ? 'red' : 'green'}">${esc(d.inventory?.low_stock || 0)}</div></div>
+                    <div class="card"><div class="card-label">Active Shipments</div><div class="card-value orange">${esc(d.shipping?.active_shipments || 0)}</div></div>
                 `;
             } catch(e) { console.error('Stats error', e); }
         }
@@ -284,16 +320,19 @@
                 if (!orders || !orders.length) { tbody.innerHTML = '<tr><td colspan="7" style="color:#8b949e">No orders yet</td></tr>'; return; }
                 tbody.innerHTML = orders.map(o => {
                     const items = (typeof o.items === 'string' ? JSON.parse(o.items) : o.items) || [];
-                    const itemStr = items.map(i => `${i.product_id} x${i.quantity}`).join(', ');
+                    const itemStr = items.map(i => `${esc(i.product_id)} x${esc(i.quantity)}`).join(', ');
+                    // The buttons' onclick takes the id as a number and the
+                    // status from this map, never a string from the server.
+                    const id = Number(o.id);
                     let actions = '';
                     const next = { pending: 'confirmed', confirmed: 'processing', processing: 'shipped', shipped: 'delivered' };
-                    if (next[o.status]) {
-                        actions = `<button class="btn btn-sm btn-blue" onclick="advanceOrder(${o.id},'${next[o.status]}')">${next[o.status]}</button>`;
+                    if (Object.hasOwn(next, o.status)) {
+                        actions = `<button class="btn btn-sm btn-blue" onclick="advanceOrder(${id},'${next[o.status]}')">${next[o.status]}</button>`;
                     }
                     if (['pending','confirmed','processing'].includes(o.status)) {
-                        actions += ` <button class="btn btn-sm btn-orange" onclick="advanceOrder(${o.id},'cancelled')">cancel</button>`;
+                        actions += ` <button class="btn btn-sm btn-orange" onclick="advanceOrder(${id},'cancelled')">cancel</button>`;
                     }
-                    return `<tr><td>${o.id}</td><td>${o.customer_id}</td><td>${itemStr}</td><td>${money(o.total)}</td><td>${badge(o.status)}</td><td>${ts(o.created_at)}</td><td>${actions}</td></tr>`;
+                    return `<tr><td>${esc(o.id)}</td><td>${esc(o.customer_id)}</td><td>${itemStr}</td><td>${money(o.total)}</td><td>${badge(o.status)}</td><td>${ts(o.created_at)}</td><td>${actions}</td></tr>`;
                 }).join('');
             } catch(e) { console.error('Orders error', e); }
         }
@@ -336,7 +375,7 @@
                 tbody.innerHTML = products.map(p => {
                     const avail = p.available ?? (p.stock - p.reserved);
                     const color = avail < 10 ? 'color:#f85149' : '';
-                    return `<tr><td>${p.id}</td><td>${p.name}</td><td>${p.sku}</td><td>${money(p.price)}</td><td>${p.stock}</td><td>${p.reserved}</td><td style="${color}">${avail}</td></tr>`;
+                    return `<tr><td>${esc(p.id)}</td><td>${esc(p.name)}</td><td>${esc(p.sku)}</td><td>${money(p.price)}</td><td>${esc(p.stock)}</td><td>${esc(p.reserved)}</td><td style="${color}">${esc(avail)}</td></tr>`;
                 }).join('');
             } catch(e) { console.error('Inventory error', e); }
         }
@@ -380,7 +419,7 @@
                 const tbody = document.getElementById('ledger-table');
                 if (!entries || !entries.length) { tbody.innerHTML = '<tr><td colspan="6" style="color:#8b949e">No entries</td></tr>'; return; }
                 tbody.innerHTML = entries.map(e => 
-                    `<tr><td style="font-size:0.75rem">${e.payment_id}</td><td>${badge(e.entry_type)}</td><td>${e.debit > 0 ? money(e.debit) : '-'}</td><td>${e.credit > 0 ? money(e.credit) : '-'}</td><td>${e.description}</td><td>${ts(e.created_at)}</td></tr>`
+                    `<tr><td style="font-size:0.75rem">${esc(e.payment_id)}</td><td>${badge(e.entry_type)}</td><td>${e.debit > 0 ? money(e.debit) : '-'}</td><td>${e.credit > 0 ? money(e.credit) : '-'}</td><td>${esc(e.description)}</td><td>${ts(e.created_at)}</td></tr>`
                 ).join('');
             } catch(e) {}
         }
@@ -393,18 +432,18 @@
                 const tbody = document.getElementById('shipping-table');
                 if (!shipments || !shipments.length) { tbody.innerHTML = '<tr><td colspan="6" style="color:#8b949e">No shipments</td></tr>'; return; }
                 tbody.innerHTML = shipments.map(s =>
-                    `<tr><td>${s.id}</td><td>${s.order_id}</td><td>${s.carrier}</td><td>${s.tracking_number || '-'}</td><td>${badge(s.status)}</td><td>${s.recipient_name}</td></tr>`
+                    `<tr><td>${esc(s.id)}</td><td>${esc(s.order_id)}</td><td>${esc(s.carrier)}</td><td>${esc(s.tracking_number || '-')}</td><td>${badge(s.status)}</td><td>${esc(s.recipient_name)}</td></tr>`
                 ).join('');
             } catch(e) {}
 
             try {
                 const r = await api('/api/dashboard/shipping/overview');
                 const d = await r.json();
-                const statuses = Object.entries(d.by_status || {}).map(([k,v]) => `${badge(k)} ${v}`).join('&nbsp;&nbsp;');
-                const carriers = Object.entries(d.by_carrier || {}).map(([k,v]) => `${k}: ${v}`).join(', ');
+                const statuses = Object.entries(d.by_status || {}).map(([k,v]) => `${badge(k)} ${esc(v)}`).join('&nbsp;&nbsp;');
+                const carriers = Object.entries(d.by_carrier || {}).map(([k,v]) => `${esc(k)}: ${esc(v)}`).join(', ');
                 document.getElementById('shipping-overview').innerHTML = `
                     <p style="margin-bottom:8px">${statuses || 'No shipments'}</p>
-                    <p style="color:#8b949e;font-size:0.85rem">Carriers: ${carriers || '-'} | Avg delivery: ${(d.avg_delivery_hours || 0).toFixed(1)}h</p>
+                    <p style="color:#8b949e;font-size:0.85rem">Carriers: ${carriers || '-'} | Avg delivery: ${Number(d.avg_delivery_hours || 0).toFixed(1)}h</p>
                 `;
             } catch(e) {}
         }
@@ -417,7 +456,7 @@
                 const tbody = document.getElementById('notif-table');
                 if (!notifs || !notifs.length) { tbody.innerHTML = '<tr><td colspan="6" style="color:#8b949e">No notifications</td></tr>'; return; }
                 tbody.innerHTML = notifs.map(n =>
-                    `<tr><td>${n.id}</td><td>${n.recipient}</td><td>${n.channel}</td><td>${n.template}</td><td>${badge(n.status)}</td><td>${ts(n.sent_at || n.created_at)}</td></tr>`
+                    `<tr><td>${esc(n.id)}</td><td>${esc(n.recipient)}</td><td>${esc(n.channel)}</td><td>${esc(n.template)}</td><td>${badge(n.status)}</td><td>${ts(n.sent_at || n.created_at)}</td></tr>`
                 ).join('');
             } catch(e) {}
         }
@@ -464,9 +503,9 @@
             loadServices();
         }
 
-        // Auto-refresh every 10s, starting once there is a token
+        // Auto-refresh every 10s while there is a token
         loggedIn.then(refreshAll);
-        setInterval(refreshAll, 10000);
+        setInterval(() => { if (token) refreshAll(); }, 10000);
     </script>
 </body>
 </html>
