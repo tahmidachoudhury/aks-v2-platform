@@ -73,6 +73,16 @@
     <div class="container">
         <h1>Order Fulfillment Platform <span class="refresh" onclick="refreshAll()">refresh</span></h1>
 
+        <!-- Shown while there is no admin token. The password never leaves this page except to /auth/login. -->
+        <div class="section" id="login" hidden>
+            <h2>Log in</h2>
+            <form class="form-row" onsubmit="submitLogin(event)">
+                <input type="email" id="login-email" value="admin@platform.local" autocomplete="username" readonly>
+                <input type="password" id="login-password" placeholder="Admin password" autocomplete="current-password" required>
+                <button class="btn btn-primary">Log in</button>
+            </form>
+        </div>
+
         <div class="grid" id="stats"></div>
 
         <div class="tabs">
@@ -183,20 +193,38 @@
         let token = localStorage.getItem('token') || '';
 
         let login = null;
+        let loginDone = null;
 
-        // Log in and save the token. Calls made during a login share it. A
-        // failed login leaves no token.
+        // Show the login form and wait until it has saved an admin token. Calls
+        // made while it waits share one login.
         function logIn() {
-            login = login || fetch(API + '/auth/login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email: 'admin@platform.local', password: 'admin' })
-            })
-            .then(r => r.ok ? r.json() : {})
-            .then(d => { if (d.token) { token = d.token; localStorage.setItem('token', token); } })
-            .catch(() => {})
-            .finally(() => { login = null; });
+            login = login || new Promise(resolve => {
+                loginDone = resolve;
+                document.getElementById('login').hidden = false;
+                document.getElementById('login-password').focus();
+            }).finally(() => { login = null; });
             return login;
+        }
+
+        // The gateway refuses the admin email with the wrong password (401), so
+        // only the right one returns a token. The password is not kept.
+        async function submitLogin(e) {
+            e.preventDefault();
+            const password = document.getElementById('login-password');
+            try {
+                const r = await fetch(API + '/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email: document.getElementById('login-email').value, password: password.value })
+                });
+                const d = r.ok ? await r.json() : {};
+                if (!d.token || !isAdmin(d.token)) { toast('Wrong password', true); return; }
+                token = d.token;
+                localStorage.setItem('token', token);
+                password.value = '';
+                document.getElementById('login').hidden = true;
+                loginDone();
+            } catch (err) { toast('Login failed', true); }
         }
 
         // The dashboard data is admin only. A saved token without role admin,
@@ -208,7 +236,7 @@
         }
         if (token && !isAdmin(token)) { token = ''; localStorage.removeItem('token'); }
 
-        // Auto-login on load
+        // Ask for the password on load unless a saved admin token is still here
         const loggedIn = token ? Promise.resolve() : logIn();
 
         function headers() {
@@ -464,9 +492,9 @@
             loadServices();
         }
 
-        // Auto-refresh every 10s, starting once there is a token
+        // Auto-refresh every 10s while there is a token
         loggedIn.then(refreshAll);
-        setInterval(refreshAll, 10000);
+        setInterval(() => { if (token) refreshAll(); }, 10000);
     </script>
 </body>
 </html>

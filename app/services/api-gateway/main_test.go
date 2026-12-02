@@ -130,6 +130,8 @@ func TestMainRefusesToStart(t *testing.T) {
 		{"JWT_SECRET empty", append(withoutEnv("JWT_SECRET"), "JWT_SECRET="), "JWT_SECRET is required"},
 		// With every setting, main gets past the checks and stops at the next bad one
 		{"all set", append(withoutEnv(""), "TRUSTED_PROXIES=not-a-cidr"), "invalid TRUSTED_PROXIES"},
+		// P9-12: the gateway starts without ADMIN_PASSWORD, but says no one gets admin
+		{"ADMIN_PASSWORD unset", append(withoutEnv(""), "ADMIN_EMAILS=root@example.com", "TRUSTED_PROXIES=not-a-cidr"), "ADMIN_PASSWORD is unset, so no login gets role admin"},
 	}
 	for _, kv := range requiredEnv {
 		key, _, _ := strings.Cut(kv, "=")
@@ -143,7 +145,7 @@ func TestMainRefusesToStart(t *testing.T) {
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
 			for _, kv := range os.Environ() {
 				key, _, _ := strings.Cut(kv, "=")
-				if !strings.HasSuffix(key, "_SERVICE_URL") && key != "JWT_SECRET" && key != "TRUSTED_PROXIES" {
+				if !strings.HasSuffix(key, "_SERVICE_URL") && !strings.HasPrefix(key, "ADMIN_") && key != "JWT_SECRET" && key != "TRUSTED_PROXIES" {
 					cmd.Env = append(cmd.Env, kv)
 				}
 			}
@@ -507,19 +509,20 @@ func unsignedToken(t *testing.T, claims jwt.MapClaims) string {
 }
 
 func TestAuthHandlers(t *testing.T) {
-	orig := adminEmails
+	origEmails, origPassword := adminEmails, adminPassword
 	adminEmails = parseEmails("root@example.com")
-	t.Cleanup(func() { adminEmails = orig })
+	t.Cleanup(func() { adminEmails, adminPassword = origEmails, origPassword })
 
 	tests := []struct {
-		name     string
-		handler  http.HandlerFunc
-		method   string
-		body     string
-		want     int
-		wantName string
-		wantSub  string // default alice@example.com
-		wantRole string // default customer
+		name            string
+		handler         http.HandlerFunc
+		method          string
+		body            string
+		noAdminPassword bool // ADMIN_PASSWORD unset, rather than "right-pw"
+		want            int
+		wantName        string
+		wantSub         string // default alice@example.com
+		wantRole        string // default customer
 	}{
 		{name: "login wrong method", handler: handleLogin, method: http.MethodGet, want: http.StatusMethodNotAllowed},
 		{name: "login invalid json", handler: handleLogin, method: http.MethodPost, body: `{`, want: http.StatusBadRequest},
@@ -529,22 +532,43 @@ func TestAuthHandlers(t *testing.T) {
 		{name: "register without password", handler: handleRegister, method: http.MethodPost, body: `{"email":"alice@example.com"}`, want: http.StatusBadRequest},
 		{name: "register without email", handler: handleRegister, method: http.MethodPost, body: `{"password":"pw"}`, want: http.StatusBadRequest},
 		{name: "register", handler: handleRegister, method: http.MethodPost, body: `{"email":"alice@example.com","password":"pw","name":"Alice"}`, want: http.StatusCreated, wantName: "Alice"},
-		// ADMIN_EMAILS decides the role, on login and register alike
-		{name: "login as an admin email", handler: handleLogin, method: http.MethodPost, body: `{"email":"root@example.com","password":"pw"}`, want: http.StatusOK,
+		// ADMIN_EMAILS and ADMIN_PASSWORD decide the role, on login and register alike
+		{name: "login as an admin email", handler: handleLogin, method: http.MethodPost, body: `{"email":"root@example.com","password":"right-pw"}`, want: http.StatusOK,
 			wantSub: "root@example.com", wantRole: "admin"},
-		{name: "admin email in another case", handler: handleLogin, method: http.MethodPost, body: `{"email":"Root@Example.com","password":"pw"}`, want: http.StatusOK,
+		{name: "admin email in another case", handler: handleLogin, method: http.MethodPost, body: `{"email":"Root@Example.com","password":"right-pw"}`, want: http.StatusOK,
 			wantSub: "Root@Example.com", wantRole: "admin"},
-		{name: "register an admin email", handler: handleRegister, method: http.MethodPost, body: `{"email":"root@example.com","password":"pw"}`, want: http.StatusCreated,
+		{name: "register an admin email", handler: handleRegister, method: http.MethodPost, body: `{"email":"root@example.com","password":"right-pw"}`, want: http.StatusCreated,
 			wantSub: "root@example.com", wantRole: "admin"},
+		// P9-12: an admin email with any other password gets no token at all.
+		// A customer token would own the orders the dashboard creates as admin.
+		{name: "admin email, wrong password", handler: handleLogin, method: http.MethodPost, body: `{"email":"root@example.com","password":"wrong-pw"}`, want: http.StatusUnauthorized},
+		{name: "admin email, no password", handler: handleLogin, method: http.MethodPost, body: `{"email":"root@example.com"}`, want: http.StatusUnauthorized},
+		{name: "admin email, a prefix of the password", handler: handleLogin, method: http.MethodPost, body: `{"email":"root@example.com","password":"right"}`, want: http.StatusUnauthorized},
+		{name: "register an admin email, wrong password", handler: handleRegister, method: http.MethodPost, body: `{"email":"root@example.com","password":"wrong-pw"}`, want: http.StatusUnauthorized},
+		// With ADMIN_PASSWORD unset no password works, not even an empty one
+		{name: "admin email, ADMIN_PASSWORD unset", handler: handleLogin, method: http.MethodPost, body: `{"email":"root@example.com","password":"right-pw"}`, noAdminPassword: true, want: http.StatusUnauthorized},
+		{name: "admin email, ADMIN_PASSWORD unset, empty password", handler: handleLogin, method: http.MethodPost, body: `{"email":"root@example.com","password":""}`, noAdminPassword: true, want: http.StatusUnauthorized},
+		{name: "register an admin email, ADMIN_PASSWORD unset", handler: handleRegister, method: http.MethodPost, body: `{"email":"root@example.com","password":"right-pw"}`, noAdminPassword: true, want: http.StatusUnauthorized},
+		// Other emails are as before: any password, role customer
+		{name: "other email with the admin password", handler: handleLogin, method: http.MethodPost, body: `{"email":"alice@example.com","password":"right-pw"}`, want: http.StatusOK},
+		{name: "other email, ADMIN_PASSWORD unset", handler: handleLogin, method: http.MethodPost, body: `{"email":"alice@example.com","password":"pw"}`, noAdminPassword: true, want: http.StatusOK},
+		{name: "register another email with the admin password", handler: handleRegister, method: http.MethodPost, body: `{"email":"alice@example.com","password":"right-pw","name":"Alice"}`, want: http.StatusCreated, wantName: "Alice"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			adminPassword = "right-pw"
+			if tt.noAdminPassword {
+				adminPassword = ""
+			}
 			rec := httptest.NewRecorder()
 			tt.handler(rec, httptest.NewRequest(tt.method, "/auth/x", strings.NewReader(tt.body)))
 			if rec.Code != tt.want {
 				t.Fatalf("status = %d, want %d: %s", rec.Code, tt.want, rec.Body)
 			}
 			if tt.want >= 300 {
+				if strings.Contains(rec.Body.String(), "token") {
+					t.Errorf("refused login returned a token: %s", rec.Body)
+				}
 				return
 			}
 			var body struct {

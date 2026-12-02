@@ -119,7 +119,7 @@ Next morning there is nothing to do: the new cluster starts from empty disks and
    K -n apps rollout status deployment/api-gateway --timeout=10m
    ```
 
-`jwt-secret` and `shipping-webhook-secret` need none of this. Their ExternalSecrets refresh hourly and Reloader rolls api-gateway or shipping-service on its own ([reloader](../reloader/README.md)).
+`jwt-secret`, `admin-password` and `shipping-webhook-secret` need none of this. Their ExternalSecrets refresh hourly and Reloader rolls api-gateway or shipping-service on its own ([reloader](../reloader/README.md)).
 
 ## NetworkPolicies
 
