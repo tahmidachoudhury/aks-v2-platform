@@ -664,3 +664,5 @@ func waitForDB() {
 	}
 	log.Fatal("Database not ready after 120s")
 }
+
+// Scratch change for the P8-05 check. Never merged.
