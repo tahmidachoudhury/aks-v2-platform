@@ -413,23 +413,34 @@ jobs:
           set -euo pipefail
           [[ "$ACR_NAME" =~ ^[a-z0-9]{5,50}$ ]] || { echo "The ACR_NAME secret is not a registry name." >&2; exit 1; }
           services=$(jq -r '.[]' <<<"$SERVICES")
+          git cat-file -e "$GITHUB_SHA^{commit}" \
+            || { echo "::error::This run's commit, $GITHUB_SHA, isn't in main's history." >&2; exit 1; }
           repos=$(az acr repository list --name "$ACR_NAME" -o tsv)
           : > "$RUNNER_TEMP/pins"
           unpinned=
-          # The files last a day, so a re-run after that finds none at all.
-          if [ -z "$(ls -A "$RUNNER_TEMP/pushed" 2>/dev/null)" ]; then
-            echo "::error::No push passed in this run, or its pushed-* artifacts have expired (they last a day). A manual run on main rebuilds and pins every service."
-          fi
+          expired_hint=
           while IFS= read -r svc; do
+            # The tag this run built, and the tag main's own run builds now.
+            expected=$(git log -1 --format=%H "$GITHUB_SHA" -- "app/services/$svc" | cut -c1-12)
+            latest=$(git log -1 --format=%H -- "app/services/$svc" | cut -c1-12)
+            if [ "$expected" != "$latest" ]; then
+              echo "$svc:$expected isn't pinned: main has changed $svc since, and that run pins its own tag."
+              continue
+            fi
             if [ ! -f "$RUNNER_TEMP/pushed/$svc" ]; then
+              # The files last a day, so a re-run after that finds none at all.
+              if [ -z "$expired_hint" ] && [ -z "$(ls -A "$RUNNER_TEMP/pushed" 2>/dev/null)" ]; then
+                echo "::error::No push passed in this run, or its pushed-* artifacts have expired (they last a day). A manual run on main rebuilds and pins every service."
+                expired_hint=shown
+              fi
               echo "::error::$svc: its push didn't pass in this run, so it isn't pinned."
               unpinned+=" $svc"
               continue
             fi
             tag=$(<"$RUNNER_TEMP/pushed/$svc")
-            latest=$(git log -1 --format=%H -- "app/services/$svc" | cut -c1-12)
-            if [ "$tag" != "$latest" ]; then
-              echo "$svc:$tag isn't pinned: main has changed $svc since, and that run pins its own tag."
+            if [ "$tag" != "$expected" ]; then
+              echo "::error::$svc: push recorded $tag, but this run's commit gives $expected, so it isn't pinned."
+              unpinned+=" $svc"
               continue
             fi
             tags=
@@ -494,10 +505,11 @@ jobs:
       # The step only ever touches a pull request the App opened from this
       # repo. Anyone can open a fork pull request from a branch with the same
       # name, and a same-repo one by someone else would be overwritten by the
-      # force-push, so the step stops before pushing. An open bump pull request
-      # from an older run that edits the same overlays will conflict or pin an
-      # older tag, so the step names it and the job fails after the new one
-      # opens.
+      # force-push, so the step stops before pushing. Another open bump pull
+      # request that sets a different tag in one of the same overlays will
+      # conflict with this one, so once this one opens, the step names it and
+      # the job fails. The same tag in the same overlay merges cleanly, so it
+      # isn't flagged.
       - name: Open the bump pull request
         if: steps.pin.outputs.changed == 'true'
         env:
@@ -538,11 +550,13 @@ jobs:
           url=$(jq -r --arg b "$branch" --arg author "$author" '[.[]
             | select(.headRefName == $b and .isCrossRepository == false and .author.login == $author)][0].url
             // empty' <<<"$open_prs")
-          older=$(jq -r --arg b "$branch" --arg author "$author" --arg files "$files" '
+          # "<url> <branch> <overlays it shares with this one>" per other bump.
+          others=$(jq -r --arg b "$branch" --arg author "$author" --arg files "$files" '
             ($files | split("\n")) as $f | .[]
             | select(.isCrossRepository == false and .author.login == $author)
             | select(.headRefName | startswith("ci/bump-")) | select(.headRefName != $b)
-            | select(any(.files[]?.path; IN($f[]))) | .url' <<<"$open_prs")
+            | [.url, .headRefName, ([.files[]?.path | select(IN($f[]))] | join(" "))]
+            | select(.[2] != "") | @tsv' <<<"$open_prs")
 
           git add -- k8s/apps
           git -c user.name="$bot" -c user.email="$bot_id+$bot@users.noreply.github.com" \
@@ -559,19 +573,35 @@ jobs:
           gh pr merge "$url" --repo "$GITHUB_REPOSITORY" --auto --merge
           echo "$url merges once its gates pass."
 
-          if [ -n "$older" ]; then
-            echo "::error::Older bump pull requests edit the same overlays and will conflict or pin an older tag. Close them: $(tr '\n' ' ' <<<"$older")"
-            echo "OLDER_BUMPS=$(tr '\n' ' ' <<<"$older")" >> "$GITHUB_ENV"
+          clashing=
+          while IFS=$'\t' read -r other_url other_branch shared; do
+            [ -n "$other_url" ] || continue
+            read -ra shared_files <<<"$shared"
+            differ=
+            for file in "${shared_files[@]}"; do
+              theirs=$(gh api -H "Accept: application/vnd.github.raw+json" \
+                "repos/$GITHUB_REPOSITORY/contents/$file?ref=$other_branch" | sed -n 's/^    newTag: //p')
+              if [ "$theirs" != "$(sed -n 's/^    newTag: //p' "$file")" ]; then
+                differ+=" $file"
+              fi
+            done
+            if [ -n "$differ" ]; then
+              echo "::error::Another open bump pull request, $other_url, sets a different tag in$differ, so one of the two will conflict. If its other pins are still wanted, let it merge first, or re-run its bump job or start a manual run on main. Close it only if $url covers every file it touches."
+              clashing+=" $other_url"
+            fi
+          done <<<"$others"
+          if [ -n "$clashing" ]; then
+            echo "OTHER_BUMPS=${clashing# }" >> "$GITHUB_ENV"
           fi
 
-      - name: Fail if a service wasn't pinned or an older bump is open
-        if: env.UNPINNED != '' || env.OLDER_BUMPS != ''
+      - name: Fail if a service wasn't pinned or another bump clashes
+        if: env.UNPINNED != '' || env.OTHER_BUMPS != ''
         run: |
           if [ -n "$UNPINNED" ]; then
             echo "::error::Not pinned: $UNPINNED. Fix the cause, then use Re-run failed jobs."
           fi
-          if [ -n "$OLDER_BUMPS" ]; then
-            echo "::error::Close the older bump pull requests: $OLDER_BUMPS"
+          if [ -n "$OTHER_BUMPS" ]; then
+            echo "::error::Other open bump pull requests set different tags in the same overlays: $OTHER_BUMPS"
           fi
           exit 1
 
