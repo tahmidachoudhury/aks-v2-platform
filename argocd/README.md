@@ -331,7 +331,7 @@ Then clean up. Set the version back to 1 ([When a migration fails](../k8s/migrat
 
 **P7-05 (#77): a merged tag bump deploys with no manual sync.**
 
-Bump one service's tag (merge a change to the service, wait for `app.yml` to push its image on main, then `make pin-images`, commit, merge), then:
+Merge a change to one service and wait for the pull request that `app.yml`'s `bump` job opens to merge itself. To pin by hand instead, run `make pin-images`, commit and merge. Then:
 
 ```bash
 K() { kubectl --context aks-v2-platform "$@"; }

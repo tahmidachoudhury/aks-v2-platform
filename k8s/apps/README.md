@@ -78,7 +78,7 @@ The root's chart checks the shape of every value before it renders: a GUID for e
 
 ## Images
 
-On main, `app.yml` builds each changed service, scans it with Trivy and pushes it to ACR ([workflows](../../.github/workflows/README.md)). Then pin the new tag with `make pin-images`, commit and merge, until P8-05's bump job does it.
+On main, `app.yml` builds each changed service, scans it with Trivy and pushes it to ACR. Its `bump` job then opens a pull request that pins the new tag in the service's dev overlay. The pull request merges itself once its gates pass ([workflows](../../.github/workflows/README.md)).
 
 `make images` is break-glass only. Its image skips the Trivy gate, and since it uses the same tag, CI later finds that tag already in ACR, so the scanned image never ships. It builds each service with `az acr build` from `app/services/<service>`, for `linux/amd64`. ACR runs the build, so you need no local Docker.
 
@@ -86,7 +86,7 @@ On main, `app.yml` builds each changed service, scans it with Trivy and pushes i
 - Immutable: if the tag is already in ACR, the target skips the build. It finds out by listing the registry's repositories (`az acr repository list`), then the service's tags (`az acr repository show-tags`), and matching the tag exactly. Both calls succeed when there is nothing to list, so a build starts only when the repository or tag is absent. Any error from either, such as no access to the registry, stops `make` with az's message. After each image, built or found, the target locks the tag with `az acr repository update --write-enabled false`, so pushing or deleting that tag again fails.
 - Subscription: every `az` call passes `--subscription` with `subscription_id` from `infra/persistent/terraform.tfvars`, the root that holds the registry, so it works whatever your `az` default is.
 - Clean tree: uncommitted or untracked changes in a service folder stop the target, since the tag would name a commit without them.
-- Pinning: each dev overlay pins its tag under `images`. `make pin-images` sets every overlay to its current tag, offline, with `sed`, so the comments survive. Commit the result. In P8 CI bumps the same line.
+- Pinning: each dev overlay pins its tag under `images`. CI's `bump` job sets that line for each service main pushes. To pin by hand, `make pin-images` sets every overlay to its current tag, offline, with `sed`, so the comments survive. Commit the result and merge it through a pull request.
 
 The kubelet identity has AcrPull on the registry (P3-11), so no pod needs a pull secret.
 

@@ -5,7 +5,9 @@
 # this file, or a manual run, builds every service. The workflow runs on every
 # pull request with no paths filter (D6), so app-gate reports on each one and
 # the ruleset can require it. On main, the push job then pushes each image to
-# ACR and locks its tag (P8-04). A pull request's image never leaves the runner.
+# ACR and locks its tag (P8-04), and the bump job opens a pull request that pins
+# each pushed tag in its dev overlay (P8-05). A pull request's image never
+# leaves the runner.
 name: app
 
 on:
@@ -316,25 +318,313 @@ jobs:
           az acr repository update --name "$ACR_NAME" --image "$IMAGE" --write-enabled false >/dev/null
           echo "$IMAGE is locked with write-enabled false."
 
+      # Tells the bump job this service's push passed, and with which tag. A
+      # failed push uploads nothing, so bump never pins it.
+      - name: Record the pushed tag
+        run: |
+          mkdir -p "$RUNNER_TEMP/pushed"
+          printf '%s\n' "$TAG" > "$RUNNER_TEMP/pushed/$SERVICE"
+
+      - name: Upload the pushed tag for the bump job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pushed-${{ matrix.service }}
+          path: ${{ runner.temp }}/pushed/
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  # Pins each tag main just pushed in its service's dev overlay (P8-05), on the
+  # same runs as push. Argo CD syncs main, so the change reaches the cluster
+  # through a pull request, opened by a GitHub App and set to merge itself once
+  # the gates pass. GITHUB_TOKEN can't do it: a pull request it opens starts no
+  # workflows, so the required gates would never report. The ruleset has no
+  # bypass actors, so the bot's pull request is checked like any other.
+  #
+  # A service is pinned only if its push passed in this run and its tag is in
+  # ACR. Any other service is named in the log and turns the run red, without
+  # holding back the rest. The pull request touches only k8s/, so its merge
+  # doesn't start this workflow on main again.
+  bump:
+    name: bump
+    needs: [changes, push]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.any == 'true'
+      && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # A push run and a manual run on the same commit share a bump branch, so
+    # they take turns rather than race on it. Keyed by commit, so a bump for
+    # another commit, which may pin other services, never waits or is replaced.
+    concurrency:
+      group: ${{ github.workflow }}-bump-${{ github.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # sign in to Azure as id-gh-app to read the tags in ACR
+    env:
+      SERVICES: ${{ needs.changes.outputs.services }}
+    defaults:
+      run:
+        shell: bash # pipefail, so a failing command piped into another fails
+    steps:
+      # main as it is now, not this run's commit, so the pull request edits the
+      # tags main pins today, and the full history to find each service's
+      # latest commit there.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      # One file per service whose push passed, named for the service and
+      # holding its tag. A service with no file has nothing to pin.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pushed-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/pushed
+
+      - name: Sign in to Azure
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID_APP }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # As in push: az can print these names in a warning, and the log is public.
+      - name: Mask the Azure display names
+        run: |
+          sub_name=$(az account show --query name -o tsv)
+          tenant_name=$(az account show --query tenantDisplayName -o tsv)
+          for name in "$sub_name" "$tenant_name"; do
+            if [ -n "$name" ]; then echo "::add-mask::$name"; fi
+          done
+
+      # Writes "<tag> <service>" for each service to pin. A tag whose service
+      # main has changed again since is skipped without an error: the later
+      # commit's run pins its own tag, and pinning this one could undo it. The
+      # ACR lookups work as in push, so an auth or network error fails the step
+      # rather than reading as "not there".
+      - name: Choose the tags to pin
+        env:
+          ACR_NAME: ${{ secrets.ACR_NAME }}
+        run: |
+          set -euo pipefail
+          [[ "$ACR_NAME" =~ ^[a-z0-9]{5,50}$ ]] || { echo "The ACR_NAME secret is not a registry name." >&2; exit 1; }
+          services=$(jq -r '.[]' <<<"$SERVICES")
+          git cat-file -e "$GITHUB_SHA^{commit}" \
+            || { echo "::error::This run's commit, $GITHUB_SHA, isn't in main's history." >&2; exit 1; }
+          repos=$(az acr repository list --name "$ACR_NAME" -o tsv)
+          : > "$RUNNER_TEMP/pins"
+          unpinned=
+          expired_hint=
+          while IFS= read -r svc; do
+            # The tag this run built, and the tag main's own run builds now.
+            expected=$(git log -1 --format=%H "$GITHUB_SHA" -- "app/services/$svc" | cut -c1-12)
+            latest=$(git log -1 --format=%H -- "app/services/$svc" | cut -c1-12)
+            if [ "$expected" != "$latest" ]; then
+              echo "$svc:$expected isn't pinned: main has changed $svc since, and that run pins its own tag."
+              continue
+            fi
+            if [ ! -f "$RUNNER_TEMP/pushed/$svc" ]; then
+              # The files last a day, so a re-run after that finds none at all.
+              if [ -z "$expired_hint" ] && [ -z "$(ls -A "$RUNNER_TEMP/pushed" 2>/dev/null)" ]; then
+                echo "::error::No push passed in this run, or its pushed-* artifacts have expired (they last a day). A manual run on main rebuilds and pins every service."
+                expired_hint=shown
+              fi
+              echo "::error::$svc: its push didn't pass in this run, so it isn't pinned."
+              unpinned+=" $svc"
+              continue
+            fi
+            tag=$(<"$RUNNER_TEMP/pushed/$svc")
+            if [ "$tag" != "$expected" ]; then
+              echo "::error::$svc: push recorded $tag, but this run's commit gives $expected, so it isn't pinned."
+              unpinned+=" $svc"
+              continue
+            fi
+            tags=
+            if grep -qxF "$svc" <<<"$repos"; then
+              tags=$(az acr repository show-tags --name "$ACR_NAME" --repository "$svc" -o tsv)
+            fi
+            if ! grep -qxF "$tag" <<<"$tags"; then
+              echo "::error::$svc:$tag isn't in ACR, so it isn't pinned."
+              unpinned+=" $svc"
+              continue
+            fi
+            printf '%s %s\n' "$tag" "$svc" >> "$RUNNER_TEMP/pins"
+          done <<<"$services"
+          echo "UNPINNED=${unpinned# }" >> "$GITHUB_ENV"
+
+      # The same edit as make pin-images, for the chosen services only: sed
+      # keeps the overlay's comments, which kustomize edit would drop. CI
+      # doesn't call make, so the two must change together.
+      - name: Pin the tags in the dev overlays
+        id: pin
+        run: |
+          set -euo pipefail
+          unpinned=${UNPINNED:-}
+          while read -r tag svc; do
+            file=k8s/apps/$svc/overlays/dev/kustomization.yaml
+            if [ ! -f "$file" ] || [ "$(grep -c '^    newTag: ' "$file")" != 1 ]; then
+              echo "::error::$file needs exactly one newTag line to pin. Check its images entry."
+              unpinned+=" $svc"
+              continue
+            fi
+            sed -E "s/^(    newTag: ).*/\1$tag/" "$file" > "$file.tmp"
+            mv "$file.tmp" "$file"
+            echo "$svc: $tag"
+          done < "$RUNNER_TEMP/pins"
+          echo "UNPINNED=${unpinned# }" >> "$GITHUB_ENV"
+          if git diff --quiet -- k8s/apps; then
+            echo "Every overlay already pins these tags, so there is nothing to open."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git diff -- k8s/apps
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Scoped to what the pull request needs, on this repo only.
+      - name: Get a token for the bump App
+        id: app-token
+        if: steps.pin.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          # The App ID. GitHub takes it in place of the client ID.
+          client-id: ${{ secrets.BUMP_APP_ID }}
+          private-key: ${{ secrets.BUMP_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # The branch is named for this run's commit. A re-run rebuilds it from
+      # main as it is now and force-pushes, so it updates the open pull request
+      # or, if that one merged or closed, opens a new one. The commit is the
+      # App's bot user's, so the history shows who made it. gh pr merge --auto
+      # merges at once if the checks have already passed.
+      #
+      # The step only ever touches a pull request the App opened from this
+      # repo. Anyone can open a fork pull request from a branch with the same
+      # name, and a same-repo one by someone else would be overwritten by the
+      # force-push, so the step stops before pushing. Another open bump pull
+      # request that sets a different tag in one of the same overlays will
+      # conflict with this one, so once this one opens, the step names it and
+      # the job fails. The same tag in the same overlay merges cleanly, so it
+      # isn't flagged.
+      - name: Open the bump pull request
+        if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          branch=ci/bump-${GITHUB_SHA::12}
+          bot="${APP_SLUG}[bot]"
+          author="app/$APP_SLUG" # how gh names an App that authored a pull request
+          bot_id=$(gh api "users/$bot" --jq .id)
+          files=$(git diff --name-only -- k8s/apps)
+          pinned=$(while IFS= read -r file; do
+            printf '%s: %s\n' "$(cut -d/ -f3 <<<"$file")" "$(sed -n 's/^    newTag: //p' "$file")"
+          done <<<"$files")
+          count=$(grep -c . <<<"$pinned")
+          if [ "$count" -eq 1 ]; then
+            title="chore(k8s): bump ${pinned/: / to }"
+          else
+            title="chore(k8s): bump $count dev image tags"
+          fi
+          body=$(printf 'Pins the tags that main pushed to ACR in %s.\n\n%s\n' "$RUN_URL" "$pinned")
+
+          open_prs=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 200 \
+            --json url,headRefName,isCrossRepository,author,files)
+          forks=$(jq -r --arg b "$branch" '.[] | select(.headRefName == $b and .isCrossRepository) | .url' <<<"$open_prs")
+          if [ -n "$forks" ]; then
+            echo "::warning::Ignoring fork pull requests from a branch named $branch: $forks"
+          fi
+          foreign=$(jq -r --arg b "$branch" --arg author "$author" '.[]
+            | select(.headRefName == $b and .isCrossRepository == false and .author.login != $author)
+            | .url' <<<"$open_prs")
+          if [ -n "$foreign" ]; then
+            echo "::error::$branch already has an open pull request the bump App didn't open: $foreign. Left untouched; close it, then re-run this job."
+            exit 1
+          fi
+          url=$(jq -r --arg b "$branch" --arg author "$author" '[.[]
+            | select(.headRefName == $b and .isCrossRepository == false and .author.login == $author)][0].url
+            // empty' <<<"$open_prs")
+          # "<url> <branch> <overlays it shares with this one>" per other bump.
+          others=$(jq -r --arg b "$branch" --arg author "$author" --arg files "$files" '
+            ($files | split("\n")) as $f | .[]
+            | select(.isCrossRepository == false and .author.login == $author)
+            | select(.headRefName | startswith("ci/bump-")) | select(.headRefName != $b)
+            | [.url, .headRefName, ([.files[]?.path | select(IN($f[]))] | join(" "))]
+            | select(.[2] != "") | @tsv' <<<"$open_prs")
+
+          git add -- k8s/apps
+          git -c user.name="$bot" -c user.email="$bot_id+$bot@users.noreply.github.com" \
+            commit -q -m "$title" -m "$body"
+          git push --force "https://x-access-token:$GH_TOKEN@${GITHUB_SERVER_URL#https://}/$GITHUB_REPOSITORY.git" \
+            "HEAD:refs/heads/$branch"
+
+          if [ -z "$url" ]; then
+            url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body "$body")
+          else
+            echo "$url already exists for $branch, so the push updated it."
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/${url##*/}" -f title="$title" -f body="$body" >/dev/null
+          fi
+          gh pr merge "$url" --repo "$GITHUB_REPOSITORY" --auto --merge
+          echo "$url merges once its gates pass."
+
+          clashing=
+          while IFS=$'\t' read -r other_url other_branch shared; do
+            [ -n "$other_url" ] || continue
+            read -ra shared_files <<<"$shared"
+            differ=
+            for file in "${shared_files[@]}"; do
+              theirs=$(gh api -H "Accept: application/vnd.github.raw+json" \
+                "repos/$GITHUB_REPOSITORY/contents/$file?ref=$other_branch" | sed -n 's/^    newTag: //p')
+              if [ "$theirs" != "$(sed -n 's/^    newTag: //p' "$file")" ]; then
+                differ+=" $file"
+              fi
+            done
+            if [ -n "$differ" ]; then
+              echo "::error::Another open bump pull request, $other_url, sets a different tag in$differ, so one of the two will conflict. If its other pins are still wanted, let it merge first, or re-run its bump job or start a manual run on main. Close it only if $url covers every file it touches."
+              clashing+=" $other_url"
+            fi
+          done <<<"$others"
+          if [ -n "$clashing" ]; then
+            echo "OTHER_BUMPS=${clashing# }" >> "$GITHUB_ENV"
+          fi
+
+      - name: Fail if a service wasn't pinned or another bump clashes
+        if: env.UNPINNED != '' || env.OTHER_BUMPS != ''
+        run: |
+          if [ -n "$UNPINNED" ]; then
+            echo "::error::Not pinned: $UNPINNED. Fix the cause, then use Re-run failed jobs."
+          fi
+          if [ -n "$OTHER_BUMPS" ]; then
+            echo "::error::Other open bump pull requests set different tags in the same overlays: $OTHER_BUMPS"
+          fi
+          exit 1
+
   # The required check. It runs even when the other jobs fail or are skipped.
   # It passes when changes passed and build passed, or build was skipped
-  # because no service changed. push passes, or is skipped off main, so a
-  # failed push on main fails the gate.
+  # because no service changed. push and bump pass, or are skipped off main,
+  # so a failed push or bump on main fails the gate.
   app-gate:
     name: app-gate
     if: always()
-    needs: [changes, build, push]
+    needs: [changes, build, push, bump]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check changes, build and push passed
+      - name: Check changes, build, push and bump passed
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           PUSH_RESULT: ${{ needs.push.result }}
+          BUMP_RESULT: ${{ needs.bump.result }}
           ANY: ${{ needs.changes.outputs.any }}
         run: |
-          echo "changes: $CHANGES_RESULT, services changed: ${ANY:-unknown}, build: $BUILD_RESULT, push: $PUSH_RESULT"
+          echo "changes: $CHANGES_RESULT, services changed: ${ANY:-unknown}, build: $BUILD_RESULT, push: $PUSH_RESULT, bump: $BUMP_RESULT"
           test "$CHANGES_RESULT" = success
           if [ "$ANY" = true ]; then
             test "$BUILD_RESULT" = success
@@ -342,3 +632,4 @@ jobs:
             test "$BUILD_RESULT" = skipped
           fi
           test "$PUSH_RESULT" = success || test "$PUSH_RESULT" = skipped
+          test "$BUMP_RESULT" = success || test "$BUMP_RESULT" = skipped

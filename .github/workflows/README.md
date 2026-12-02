@@ -18,6 +18,40 @@ A tag already in ACR isn't pushed again, and pushes of one service run one at a 
 Each tag is then locked with `--write-enabled false`, which stops an accidental overwrite or delete.
 AcrPush can lift the lock, so it does not protect against a compromised main build.
 
+The `bump` job then pins each pushed tag in its service's dev overlay, on the same `newTag` line
+`make pin-images` edits. It pins a service only if its push passed in this run and its tag is in
+ACR, which it reads as `id-gh-app`. A GitHub App commits the change to `ci/bump-<sha>`, opens a
+pull request and turns on auto-merge. A pull request opened with `GITHUB_TOKEN` would start no
+workflows, so its gates would never report. The bump pull request goes through the ruleset like any
+other and merges once its gates pass. It touches only `k8s/`, so its merge doesn't start `app.yml`
+again, and Argo CD syncs only the Applications whose overlay changed.
+
+A service isn't pinned if its push failed or recorded a different tag, or its tag isn't in ACR. The
+same goes for an overlay without exactly one `newTag` line. Each case turns the run red, but the
+others are still pinned. The job skips a service that main has changed since the run's commit,
+because that later commit's run pins its own tag. If every overlay already pins its tag, no pull
+request opens.
+
+A re-run rebuilds `ci/bump-<sha>` from main as it is now and updates its open pull request, or
+opens a new one. Bumps for the same commit, such as a push run and a manual run, take turns. The
+`pushed-*` artifacts that tell `bump` what to pin last a day. After that, "Re-run failed jobs" pins
+nothing, since it runs `bump` without them. "Re-run all jobs" or a manual run on main rebuilds and
+pins.
+
+If someone closes a bump pull request without merging it, its tags stay unpinned and main stays
+green. Re-run the run's `bump` job within a day, or start a manual run on main.
+
+The job only touches a pull request the App opened from this repo. It ignores a fork pull request
+from a branch with the same name. If someone else has an open pull request on `ci/bump-<sha>`, the
+job fails without pushing, so close that pull request and re-run the job.
+
+Two bump pull requests that set different tags in the same overlay conflict, so the second to merge
+gets stuck. The run that opens the second one still opens it, then names the other and fails. If
+the other pull request's remaining pins are still wanted, let it merge first. Then re-run this
+run's `bump` job within a day, or start a manual run on main. Close the other pull request only if
+the new one covers every overlay it touches. Two that set the same tag merge cleanly, so the job
+doesn't flag them.
+
 A change to `app.yml`, or a manual run, builds every service. The workflow runs on every pull
 request with no paths filter, so its `app-gate` job reports on each one and is a required
 check. Trivy is a release binary pinned by version and SHA256 in the workflow.
@@ -71,5 +105,30 @@ plan file never leaves the runner, so the raw plan is only available by running 
 
 OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are pinned by
 version and SHA256.
+
+## The bump App
+
+The `bump` job commits and opens pull requests as the GitHub App `aks-v2-bump-tahmidachoudhury`.
+Its installation covers this repo only and grants contents and pull requests read and write, and
+metadata read. Two repository secrets hold it:
+
+| Secret | Value |
+| --- | --- |
+| `BUMP_APP_ID` | The App ID. The job passes it as `client-id`, which GitHub accepts |
+| `BUMP_APP_PRIVATE_KEY` | A private key generated on the App's page |
+
+The key doesn't expire. To rotate it, generate a new key on the App's page and store it:
+
+```sh
+gh secret set BUMP_APP_PRIVATE_KEY -R tahmidachoudhury/aks-v2-platform < key.pem
+```
+
+Then delete the old key on the App's page and delete `key.pem`.
+
+Both are repository secrets, so any workflow run by a pull request from a branch in this repo can
+read them, not just main. Fork pull requests get no secrets. Moving them to an environment that
+only main can use is a follow-up. A job that names an environment gets that environment's OIDC
+subject, and `id-gh-app` trusts only the main branch subject. So the App-token steps first need a
+job of their own, apart from `bump`'s Azure sign-in.
 
 GitHub only runs `.yml` and `.yaml` files here, so Actions ignores this README.
