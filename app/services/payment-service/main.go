@@ -38,6 +38,7 @@ var (
 var chargeSucceeds = func() bool { return rand.Intn(10) != 0 }
 
 func main() {
+	log.Println("Payment service starting")
 	dbURL := requireEnv("DATABASE_URL")
 
 	var err error
