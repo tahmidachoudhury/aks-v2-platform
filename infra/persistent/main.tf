@@ -48,7 +48,7 @@ module "keyvault" {
   # Every secret the services read, from app/services and the service
   # catalogue. Bump a number to rotate that secret. See the module README.
   generated_secrets = {
-    postgres-password       = 1
+    postgres-password       = 2
     jwt-secret              = 1
     shipping-webhook-secret = 2
     redis-password          = 1

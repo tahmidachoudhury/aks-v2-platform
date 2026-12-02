@@ -54,7 +54,7 @@ That is a hard cut, not a zero-downtime rotation. It is fine for `jwt-secret`, w
 - `postgres-password` and `redis-password`: between the server taking the new password and the services restarting with it, new connections fail. The data runbook keeps that window to a few minutes.
 - `shipping-webhook-secret`: carriers keep sending the old value.
 
-A zero-downtime rotation, as [Secrets delivery](../../../docs/architecture-decisions.md#secrets-delivery) describes, needs two secrets at once (for example `postgres-password-a` and `-b` with a second DB role). This module generates one value per name, so add the second name to `generated_secrets`, move the consumers over, then remove the old one. P9-08 tests this.
+A zero-downtime rotation, as [Secrets delivery](../../../docs/architecture-decisions.md#secrets-delivery) describes, needs two secrets at once (for example `postgres-password-a` and `-b` with a second DB role). This module generates one value per name, so add the second name to `generated_secrets`, move the consumers over, then remove the old one. That rotation is untested and tracked in #219. P9-08 tests the hard cut above.
 
 ## First apply and the 403
 
