@@ -25,13 +25,6 @@ var db *sql.DB
 var shuttingDown atomic.Bool
 
 func main() {
-	// Deliberate drill commit for P9-05 (D12): the service crashes at startup so
-	// the rollback runbook can be exercised. Nothing sets P9_05_DRILL. PR C
-	// reverts this commit.
-	if os.Getenv("P9_05_DRILL") == "" {
-		log.Fatal("P9-05 drill: notification-service refuses to start without P9_05_DRILL")
-	}
-
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		log.Fatal("DATABASE_URL is required")
