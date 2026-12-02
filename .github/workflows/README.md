@@ -18,6 +18,24 @@ A tag already in ACR isn't pushed again, and pushes of one service run one at a 
 Each tag is then locked with `--write-enabled false`, which stops an accidental overwrite or delete.
 AcrPush can lift the lock, so it does not protect against a compromised main build.
 
+The `bump` job then pins each pushed tag in its service's dev overlay, on the same `newTag` line
+`make pin-images` edits. It pins a service only if its push passed in this run and its tag is in
+ACR, which it reads as `id-gh-app`. A GitHub App commits the change to `ci/bump-<sha>`, opens a
+pull request and turns on auto-merge. A pull request opened with `GITHUB_TOKEN` would start no
+workflows, so its gates would never report. The bump pull request goes through the ruleset like any
+other and merges once its gates pass. It touches only `k8s/`, so its merge doesn't start `app.yml`
+again, and Argo CD syncs only the Applications whose overlay changed.
+
+A service whose push failed, or whose tag isn't in ACR, isn't pinned and turns the run red, but the
+others are still pinned. A tag older than main's latest commit to its service is skipped, since
+that commit's run pins its own. If every overlay already pins its tag, no pull request opens. A
+re-run rebuilds `ci/bump-<sha>` from main as it is now and updates its open pull request, or opens
+a new one.
+
+Two runs that pin the same service before either bump merges open two pull requests that edit the
+same line, and whichever merges second conflicts. Close the older one. If the newer one is stuck,
+re-run its run's `bump` job within a day, while the run's artifacts last.
+
 A change to `app.yml`, or a manual run, builds every service. The workflow runs on every pull
 request with no paths filter, so its `app-gate` job reports on each one and is a required
 check. Trivy is a release binary pinned by version and SHA256 in the workflow.

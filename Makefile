@@ -131,7 +131,8 @@ images: ## Build each service into ACR with az acr build. Skips tags already the
 
 # Offline. Sets newTag in each dev overlay to the tag make images builds,
 # with sed so the overlay's comments survive (kustomize edit drops them).
-# Commit the result.
+# Commit the result. app.yml's bump job makes the same edit without make, so
+# change both together.
 pin-images: ## Pin each dev overlay to its service's current image tag. Edits Git
 	set -euo pipefail; \
 	for svc in $(SERVICES); do \
