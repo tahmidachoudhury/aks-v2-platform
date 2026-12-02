@@ -92,6 +92,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid SHUTDOWN_DRAIN_DELAY: %v", err)
 	}
+	log.Printf("API Gateway starting, drain delay %s", drainDelay)
 	server := &http.Server{
 		Addr:         ":" + port,
 		Handler:      mux,
