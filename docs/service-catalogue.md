@@ -39,7 +39,7 @@ api-gateway checks the JWT and sets `X-User-Email` from `sub` and `X-User-Role` 
 | Role       | Who                                                    | Set by                                                                       |
 | ---------- | ------------------------------------------------------ | ---------------------------------------------------------------------------- |
 | `customer` | Anyone who logs in or registers with any other email   | api-gateway                                                                  |
-| `admin`    | An email in the gateway's `ADMIN_EMAILS`               | api-gateway                                                                  |
+| `admin`    | An email in the gateway's `ADMIN_EMAILS`, with `ADMIN_PASSWORD` | api-gateway                                                         |
 | `service`  | An internal caller. The scheduler sends `X-User-Email: scheduler` | The caller, straight to the backend. The gateway never issues it |
 
 A missing or unknown role counts as `customer`. Every backend applies the same rules:
@@ -54,7 +54,7 @@ A missing or unknown role counts as `customer`. Every backend applies the same r
 Limits:
 
 - The headers are not signed. Anything that reaches a backend directly can claim any email and any role, including `service`. The P6-08 NetworkPolicies close this. Until then, only the gateway and internal callers should reach the backends.
-- Login checks no password, so anyone who knows an email in `ADMIN_EMAILS` gets an admin token. Compose sets `admin@platform.local`, the dashboard UI's auto-login. Set it nowhere shared until login checks credentials.
+- Login checks a password only for the emails in `ADMIN_EMAILS`, against `ADMIN_PASSWORD` (P9-12). Any other password for them gets 401, and so does every password while `ADMIN_PASSWORD` is unset. Every other email logs in with any password, so anyone can act as any customer. `admin@platform.local` is the dashboard UI's login. Compose sets it, and AKS does from P9-12c ([order](../k8s/apps/README.md#admin-login)).
 - The worker calls no service yet. When it does, it must send `X-User-Role: service`.
 
 ## Health
@@ -174,8 +174,8 @@ Public entry point. Issues JWTs, rate limits and proxies to the backend services
 
 | Method | Path                                                                                                                  | Purpose                                                                       |
 | ------ | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| POST   | `/auth/login`                                                                                                         | Return a 24-hour JWT for any email and password                               |
-| POST   | `/auth/register`                                                                                                      | Return a 24-hour JWT. Needs an email and password. Stores nothing             |
+| POST   | `/auth/login`                                                                                                         | Return a 24-hour JWT for any email and password. An email in `ADMIN_EMAILS` needs `ADMIN_PASSWORD`, or gets 401 |
+| POST   | `/auth/register`                                                                                                      | Return a 24-hour JWT. Needs an email and password. Stores nothing. An email in `ADMIN_EMAILS` needs `ADMIN_PASSWORD`, as on login |
 | Any    | `/api/orders/*`, `/api/inventory/*`, `/api/payments/*`, `/api/notifications/*`, `/api/shipping/*`, `/api/dashboard/*` | Rate limit, check the JWT, strip the prefix and proxy to the matching service |
 | GET    | `/`                                                                                                                   | The dashboard UI page, proxied from dashboard-api. No JWT check or rate limit |
 | GET    | `/livez`, `/healthz`                                                                                                  | Health                                                                        |
@@ -185,7 +185,8 @@ Public entry point. Issues JWTs, rate limits and proxies to the backend services
 | Variable                                                                                                                                         | Required | Default                   | Secret | Notes                                                                                               |
 | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------- | ------------------------- | ------ | --------------------------------------------------------------------------------------------------- |
 | `JWT_SECRET`                                                                                                                                     | Yes      | none                      | Yes    | HS256 signing key. Exits on startup if unset                                                        |
-| `ADMIN_EMAILS` | No | none | No | Comma-separated emails whose tokens carry role `admin`, matched without case. Compose sets `admin@platform.local`, the dashboard UI's login |
+| `ADMIN_EMAILS` | No | none | No | Comma-separated emails whose tokens carry role `admin`, matched without case. Compose sets `admin@platform.local`, the dashboard UI's login. AKS sets it from P9-12c |
+| `ADMIN_PASSWORD` | No | none | Yes | The password for the emails in `ADMIN_EMAILS`, compared in constant time. Unset means they cannot log in, which the gateway logs once at startup. Compose sets `local-dev-admin`. On AKS it comes from the Key Vault secret `admin-password` |
 | `REDIS_URL`                                                                                                                                      | No       | none                      | No     | Rate limiting is off if unset, invalid or unreachable at startup. The compose value has no password |
 | `PORT`                                                                                                                                           | No       | `8080`                    | No     |                                                                                                     |
 | `TRUSTED_PROXIES`                                                                                                                                | No       | none                      | No     | Comma-separated CIDRs of proxies, such as Traefik, whose `X-Forwarded-For` the rate limit trusts. Exits on startup if an entry is invalid. Not set in compose |
@@ -199,7 +200,7 @@ Public entry point. Issues JWTs, rate limits and proxies to the backend services
 
 **Notes:**
 
-- Login and register accept any credentials. There is no user store. The token's role is `admin` for an email in `ADMIN_EMAILS` and `customer` otherwise, so anyone who knows an admin email can log in as admin. Set `ADMIN_EMAILS` only where that is acceptable, such as compose, until login checks credentials.
+- Login and register accept any credentials except for an email in `ADMIN_EMAILS`. There is no user store. An admin email with `ADMIN_PASSWORD` gets role `admin`. With any other password it gets 401 and no token. A customer token would not do: it would own the orders the dashboard creates as admin. Every other email gets role `customer`.
 - These paths skip the JWT check: `/healthz`, `/auth/*`, `/api/shipping/webhook` and any path ending in `/healthz`.
 - The gateway drops any `X-User-Email` or `X-User-Role` the client sends. With a valid JWT, it sets `X-User-Email` from `sub` and `X-User-Role` from `role`. order-service, inventory-service, payment-service, notification-service and shipping-service return 401 without `X-User-Email`, except on `/livez`, `/healthz` and shipping's `/webhook`. They trust both headers as given and apply [Identity and roles](#identity-and-roles). Only the gateway and internal callers should reach the backends (P6-08).
 - The rate limit is 100 requests a minute per client IP. The IP is the TCP peer address without the port. When the peer is in `TRUSTED_PROXIES`, the IP is the right-most `X-Forwarded-For` entry that is not itself a trusted proxy, so a client cannot choose its own counter. With `TRUSTED_PROXIES` unset, the header is ignored.
@@ -494,10 +495,11 @@ Admin dashboard UI and read-only analytics over the shared database.
 
 **Events:** none.
 
-**Outbound calls:** none from the server. The UI calls its own origin (`window.location.origin`) for `/auth/login` and `/api/*`, including `/api/dashboard/*`, with the JWT from its auto-login. On a 401 from `/api/*`, the UI drops its saved token, logs in again and retries the call once. On load, it also drops a saved token whose `role` claim is not `admin`, since the dashboard data would return 403.
+**Outbound calls:** none from the server. The UI calls its own origin (`window.location.origin`) for `/auth/login` and `/api/*`, including `/api/dashboard/*`, with the JWT from its login. With no saved admin token, the UI shows a login form for `admin@platform.local` and asks for the admin password. It keeps the token, not the password. On a 401 from `/api/*`, the UI drops its saved token, shows the form again and retries the call once after the login. On load, it also drops a saved token whose `role` claim is not `admin`, since the dashboard data would return 403.
 
 **Notes:**
 
 - The UI loads from api-gateway at `/`, so one origin serves the page, `/auth/*` and `/api/*`. The ingress or HTTPRoute sends every path to api-gateway and none to dashboard-api. Under compose, open the UI at `http://localhost:8080/`.
-- `/dashboard/*`, except `/dashboard/healthz`, returns 401 without `X-User-Email`, as on the other backends, and 403 unless `X-User-Role` is `admin`. Through the gateway that means a valid JWT for an email in `ADMIN_EMAILS`. Anything that reaches dashboard-api directly can forge the headers, so only the gateway should reach it (P6-08).
+- The UI escapes every value from the server before it goes into the page. A stored value such as a `customer_id` that holds HTML shows as text. The page has no Content-Security-Policy, because its script and `onclick` handlers are inline and a policy that blocks inline script would break it.
+- `/dashboard/*`, except `/dashboard/healthz`, returns 401 without `X-User-Email`, as on the other backends, and 403 unless `X-User-Role` is `admin`. Through the gateway that means a valid JWT from a login with an email in `ADMIN_EMAILS` and `ADMIN_PASSWORD`. Anything that reaches dashboard-api directly can forge the headers, so only the gateway should reach it (P6-08).
 - It reads four tables that four other services own. A schema change there needs a dashboard check.

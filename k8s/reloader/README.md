@@ -9,6 +9,7 @@ The services read their secrets from environment variables once, at startup. ESO
 | Key Vault secret | Kubernetes Secret in `apps` | Refresh | Restarts |
 | --- | --- | --- | --- |
 | `jwt-secret` | `api-gateway` | Hourly | api-gateway |
+| `admin-password` | `api-gateway` | Hourly | api-gateway |
 | `shipping-webhook-secret` | `shipping-service` | Hourly | shipping-service |
 | `redis-password` | `api-gateway-redis` (inside `REDIS_URL`) | On `force-sync` only | api-gateway |
 | `postgres-password` | `<service>-postgres`, one per Postgres user: order, inventory, payment, notification, shipping, dashboard-api, scheduler | On `force-sync` only | All seven |

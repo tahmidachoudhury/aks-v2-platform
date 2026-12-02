@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -32,6 +33,10 @@ var (
 	// Emails whose tokens carry role admin, from ADMIN_EMAILS
 	adminEmails map[string]bool
 
+	// The password those emails must log in with, from ADMIN_PASSWORD. Empty
+	// means no one can log in as them.
+	adminPassword string
+
 	// Set on SIGTERM so /healthz fails and the pod leaves the Service endpoints
 	shuttingDown atomic.Bool
 )
@@ -40,6 +45,10 @@ func main() {
 	jwtSecret = []byte(requireEnv("JWT_SECRET"))
 
 	adminEmails = parseEmails(os.Getenv("ADMIN_EMAILS"))
+	adminPassword = os.Getenv("ADMIN_PASSWORD")
+	if adminPassword == "" {
+		log.Println("WARNING: ADMIN_PASSWORD is unset, so no login gets role admin")
+	}
 
 	dashboardURL := requireEnv("DASHBOARD_SERVICE_URL")
 	routes = newRoutes(dashboardURL)
@@ -199,11 +208,16 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// In production this would validate against a user database
-	// For this project, accept any email/password and return a JWT
+	// There is no user store. Any email and password get a token, except an
+	// admin email, which needs ADMIN_PASSWORD.
+	role, ok := roleFor(req.Email, req.Password)
+	if !ok {
+		httpError(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub":  req.Email,
-		"role": roleFor(req.Email),
+		"role": role,
 		"exp":  time.Now().Add(24 * time.Hour).Unix(),
 		"iat":  time.Now().Unix(),
 	})
@@ -239,11 +253,17 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Return a JWT for the new user
+	// Return a JWT for the new user. An admin email needs ADMIN_PASSWORD
+	// here too, or registering would hand out what login refuses.
+	role, ok := roleFor(req.Email, req.Password)
+	if !ok {
+		httpError(w, "invalid credentials", http.StatusUnauthorized)
+		return
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub":  req.Email,
 		"name": req.Name,
-		"role": roleFor(req.Email),
+		"role": role,
 		"exp":  time.Now().Add(24 * time.Hour).Unix(),
 		"iat":  time.Now().Unix(),
 	})
@@ -341,14 +361,27 @@ func parseEmails(list string) map[string]bool {
 	return emails
 }
 
-// roleFor is the role a token for email carries: admin for an address in
-// ADMIN_EMAILS, otherwise customer. The gateway never issues role service;
-// only internal callers send it, directly to the backends.
-func roleFor(email string) string {
-	if adminEmails[strings.ToLower(strings.TrimSpace(email))] {
-		return "admin"
+// roleFor is the role a token for email carries, and false when the gateway
+// must issue none. Any other email gets customer, whatever the password. An
+// address in ADMIN_EMAILS gets admin with ADMIN_PASSWORD and no token
+// without it: a customer token for it would own the orders the dashboard
+// creates as admin. The gateway never issues role service; only internal
+// callers send it, directly to the backends.
+func roleFor(email, password string) (string, bool) {
+	if !adminEmails[strings.ToLower(strings.TrimSpace(email))] {
+		return "customer", true
 	}
-	return "customer"
+	if !isAdminPassword(password) {
+		return "", false
+	}
+	return "admin", true
+}
+
+// isAdminPassword compares in constant time, so the response time says
+// nothing about how much of the password matched. An unset ADMIN_PASSWORD
+// matches nothing, not even an empty password.
+func isAdminPassword(password string) bool {
+	return adminPassword != "" && subtle.ConstantTimeCompare([]byte(password), []byte(adminPassword)) == 1
 }
 
 func isPublicPath(path string) bool {
