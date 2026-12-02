@@ -3,9 +3,9 @@
 **TL;DR:** This page holds the evidence for the P9 drills, one section per card. P9-10, the secrets
 audit, ran on 2 December 2026 and passed. gitleaks 8.30.1 exits 0 over every public ref with the
 committed [`.gitleaks.toml`](../.gitleaks.toml). No project identity holds a client secret and no
-app registration exists. Local auth is off on storage, ACR and AKS, and secret scanning has no
-alerts. Two checks wait for the platform apply: Service Bus local auth and the workload identities'
-federated credentials. The other eleven cards are pending.
+app registration exists. Every federated credential trusts only this repo's workflows or the
+cluster's own service accounts. Local auth is off on storage, ACR, AKS and Service Bus, and secret
+scanning has no alerts. The other eleven cards are pending.
 
 Each drill records its date, what was run, the result and how long it took, with links to the README
 commands it used and to its evidence. Screenshots go in
@@ -71,7 +71,7 @@ Status: Pending. Card [#94](https://github.com/tahmidachoudhury/aks-v2-platform/
 
 ## P9-10: Audit for hardcoded secrets and long-lived credentials
 
-Status: Passed on 2 December 2026, with two live checks pending the platform apply. Card
+Status: Passed on 2 December 2026. Card
 [#95](https://github.com/tahmidachoudhury/aks-v2-platform/issues/95).
 
 A one-off audit run from a laptop, with no cluster and no CI job (D25). It covers git history, the
@@ -141,20 +141,24 @@ Only the project's identities were inspected (D26): every user-assigned identity
 | `id-gh-infra` | `rg-aks-v2-identity` | infra apply | 1, GitHub `environment:infra` |
 | `id-gh-infra-plan` | `rg-aks-v2-identity` | infra plan on pull requests | 1, GitHub `pull_request` |
 | `id-gh-app` | `rg-aks-v2-identity` | image builds | 1, GitHub `ref:refs/heads/main` |
-| `id-order-service` | `rg-aks-v2-persistent` | order-service | 0, pending the platform apply |
-| `id-payment-service` | `rg-aks-v2-persistent` | payment-service | 0, pending the platform apply |
-| `id-shipping-service` | `rg-aks-v2-persistent` | shipping-service | 0, pending the platform apply |
-| `id-worker` | `rg-aks-v2-persistent` | worker | 0, pending the platform apply |
-| `id-external-secrets` | `rg-aks-v2-persistent` | External Secrets Operator | 0, pending the platform apply |
-| `id-external-dns` | `rg-aks-v2-persistent` | ExternalDNS | 0, pending the platform apply |
-| `id-keda` | `rg-aks-v2-persistent` | KEDA | 0, pending the platform apply |
+| `id-order-service` | `rg-aks-v2-persistent` | order-service | 1, `apps:order-service` |
+| `id-payment-service` | `rg-aks-v2-persistent` | payment-service | 1, `apps:payment-service` |
+| `id-shipping-service` | `rg-aks-v2-persistent` | shipping-service | 1, `apps:shipping-service` |
+| `id-worker` | `rg-aks-v2-persistent` | worker | 1, `apps:worker` |
+| `id-external-secrets` | `rg-aks-v2-persistent` | External Secrets Operator | 1, `platform:external-secrets` |
+| `id-external-dns` | `rg-aks-v2-persistent` | ExternalDNS | 1, `platform:external-dns` |
+| `id-keda` | `rg-aks-v2-persistent` | KEDA | 1, `platform:keda-operator` |
 | `aks-v2-platform-agentpool` | AKS node resource group | kubelet, ACR pulls | 0, none needed |
 
 The three GitHub credentials trust `token.actions.githubusercontent.com` with audience
-`api://AzureADTokenExchange`. Their subjects name this repo by its immutable owner and repo IDs. The
-workload identities get their credentials from the platform root
-(`azurerm_federated_identity_credential.workload` in `infra/platform/main.tf`), which was mid-apply
-during the audit. Re-check them once the apply finishes.
+`api://AzureADTokenExchange`. Their subjects name this repo by its immutable owner and repo IDs.
+
+The seven workload credentials come from the platform root
+(`azurerm_federated_identity_credential.workload` in `infra/platform/main.tf`). They were read
+again once its apply had finished. Each trusts the cluster's own OIDC issuer, which matched the
+issuer AKS reports, with audience `api://AzureADTokenExchange` and the subject
+`system:serviceaccount:<namespace>:<service account>` shown in the table. The subjects match
+`local.workload_identities` in the same file.
 
 Every identity has 0 client secrets. Each also shows one certificate in Entra ID: an
 `AsymmetricX509Cert` with usage `Verify`, valid for 90 days. Azure creates and rolls it for every
@@ -173,11 +177,11 @@ service principals for AKS features, owned by another tenant.
 | State storage account | `defaultToOAuthAuthentication` | true | `infra/bootstrap/main.tf` |
 | ACR | `adminUserEnabled` | false | `infra/modules/acr/main.tf` |
 | AKS | `disableLocalAccounts` | true, Azure RBAC on | `infra/modules/aks/main.tf` |
-| Service Bus | `disableLocalAuth` | pending, not created yet | `local_auth_enabled = false` |
+| Service Bus | `disableLocalAuth` | true | `infra/modules/servicebus/main.tf` |
 
-The state account is the only storage account in the project's resource groups. AKS was still
-provisioning when it was read. The Service Bus namespace didn't exist yet, so only its config was
-checked (`infra/modules/servicebus/main.tf`). Re-check it once the platform apply finishes.
+The state account is the only storage account in the project's resource groups. AKS and the
+Service Bus namespace were read after the platform apply had finished, with both in state
+`Succeeded`. The cluster also has its OIDC issuer and Workload Identity turned on.
 
 ### Pipelines
 
