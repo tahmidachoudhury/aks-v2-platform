@@ -8,16 +8,23 @@
 # SharedAccessKey, or as the password in a connection URL.
 #
 # Each allowlist entry names one known local or test value, the rule it may
-# match and the files it may appear in. Nothing else is allowed. A real
-# secret must never be added here: rotate it and remove it from history.
+# match and the files it may appear in. Nothing else is allowed. The last entry
+# is the one exception: it skips Go variables, which are names, not values. A
+# real secret must never be added here: rotate it and remove it from history.
 
 [extend]
 useDefault = true
 
+# Any key containing PASSWORD or SECRET, in any case, such as client_secret,
+# adminPassword or MSSQL_SA_PASSWORD, set with : or = or as a quoted pair such
+# as getEnv("KEY", "value"). A suffix counts only after an underscore, so
+# references such as secretName or secretKeyRef aren't matched. The value
+# must end the line or be quoted, so prose such as "No password: lib/pq reads"
+# and calls such as os.Getenv(...) aren't matched.
 [[rules]]
 id = "hardcoded-credential"
 description = "Literal value assigned to a PASSWORD or SECRET variable"
-regex = '''\b[A-Z][A-Z0-9_]*(?:PASSWORD|SECRET)[A-Z0-9_]*(?:\s*[:=]|["']\s*[:=,])\s*["']?([^\s"',;{}$<>()\[\]]{3,})'''
+regex = '''(?i:\b[A-Z0-9_]*(?:PASSWORD|SECRET)(?:_[A-Z0-9_]*)?)(?:[ \t]*[:=][ \t]*["']?|["'][ \t]*[:=][ \t]*["']?|["'][ \t]*,[ \t]*["'])([^\s"',;{}$<>()\[\]]{3,})(?:["',;]|[ \t]*(?:#[^\n]*)?(?:\r?\n|$))'''
 keywords = ["password", "secret"]
 
 [[rules]]
@@ -26,10 +33,11 @@ description = "SharedAccessKey in a Service Bus connection string"
 regex = '''SharedAccessKey=([^;"'\s<>{}$]{3,})'''
 keywords = ["sharedaccesskey="]
 
+# The user may be empty, as in redis://:<password>@host.
 [[rules]]
 id = "connection-url-password"
 description = "Password in the user info of a connection URL"
-regex = '''\b[a-z][a-z0-9+.-]*://[^:/\s@"']+:([^@/\s"'<>{}$]{3,})@'''
+regex = '''\b[a-z][a-z0-9+.-]*://[^:/\s@"']*:([^@/\s"'<>{}$]{3,})@'''
 keywords = ["://"]
 
 # The Service Bus emulator's documented placeholder key. The emulator accepts
@@ -88,3 +96,62 @@ targetRules = ["hardcoded-credential"]
 condition = "AND"
 paths = ['''^app/services/api-gateway/main\.go$''']
 regexes = ['''^change-me-in-production$''']
+
+[[allowlists]]
+description = "Compose ADMIN_PASSWORD for the local admin login (P9-12), local stack only"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^app/docker-compose\.yml$''']
+regexes = ['''^local-dev-admin$''']
+
+[[allowlists]]
+description = "Gateway unit test passwords and signing key, used only by the tests"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^app/services/api-gateway/main_test\.go$''']
+regexes = ['''^(right-pw|right|wrong-pw|test-secret)$''']
+
+[[allowlists]]
+description = "Shipping webhook unit test secret, used only by the tests"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^app/services/shipping-service/main_test\.go$''']
+regexes = ['''^s3cret$''']
+
+[[allowlists]]
+description = "Wrong password in the README's admin login example, which must fail"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^k8s/apps/README\.md$''']
+regexes = ['''^wrong$''']
+
+[[allowlists]]
+description = "Dashboard UI login body from before P9-12, when login checked no password"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^app/services/dashboard-api/static/index\.html$''']
+regexes = ['''^admin$''']
+
+[[allowlists]]
+description = "k6 customer login, where any password is accepted"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^k8s/loadtest/script\.js$''']
+regexes = ['''^loadtest$''']
+
+[[allowlists]]
+description = "psql variable that holds the password read from the environment, not a value"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''^k8s/data/postgres/(app-role\.sql|init-app-role\.sh)$''']
+regexes = ['''^app_password$''']
+
+# Go quotes every string literal, so an unquoted value after = in Go code is
+# a variable, such as a test restoring the value it saved.
+[[allowlists]]
+description = "Go assignment from another variable, not a literal"
+targetRules = ["hardcoded-credential"]
+condition = "AND"
+paths = ['''\.go$''']
+regexTarget = "match"
+regexes = ['''=[ \t]*[A-Za-z_][A-Za-z0-9_]*[,\s]*$''']

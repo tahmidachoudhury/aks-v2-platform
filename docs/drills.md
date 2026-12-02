@@ -102,16 +102,19 @@ git clone --mirror https://github.com/tahmidachoudhury/aks-v2-platform.git /tmp/
 ./gitleaks git --config .gitleaks.toml --log-opts="--all" --redact /tmp/aks-v2.git
 ```
 
-Scope: a fresh mirror clone of the public repo, so every ref anyone can fetch. That is `main` at
-4d319e4, `tc/state-dns-known-issue` at e0fc9bf and 75 pull request heads, which hold the merged and
-deleted `tc/*` branches. gitleaks scanned 300 commits, 1.89 MB.
+Scope, as of 2 December 2026: every branch and pull request head in a fresh mirror clone of the
+public repo, so every ref anyone can fetch, including merged and deleted `tc/*` branches. gitleaks
+scanned 309 commits, 1.9 MB.
 
 Result: exit 0, no leaks, with the committed config. The default rules alone also find nothing.
 
 The default rules look for known token formats and high-entropy strings, so they miss short,
-readable passwords. The config adds three rules that catch a literal value given to a `PASSWORD` or
-`SECRET` variable, to a Service Bus `SharedAccessKey`, or as the password in a connection URL.
-Without its allowlists they raise 26 findings, all known local or test values:
+readable passwords. The config adds three rules. The first catches a literal value given to any key
+containing `password` or `secret` in any case, such as `client_secret`, `adminPassword` or
+`MSSQL_SA_PASSWORD`. The others catch a Service Bus `SharedAccessKey` and the password in a
+connection URL, with or without a user name. Without its allowlists they raise 53 findings. Two are
+Go variables assigned from other variables, which one allowlist entry skips for `.go` files. The
+other 51 are all known local or test values:
 
 | Rule | File | Findings | Why it's allowed |
 | --- | --- | --- | --- |
@@ -120,15 +123,24 @@ Without its allowlists they raise 26 findings, all known local or test values:
 | `hardcoded-credential` | `app/docker-compose.yml` | 2 | `MSSQL_SA_PASSWORD` for the emulator's SQL Edge |
 | `hardcoded-credential` | `app/docker-compose.yml` | 1 | Compose `JWT_SECRET`, local tokens only |
 | `hardcoded-credential` | `app/docker-compose.yml` | 1 | Compose `SHIPPING_WEBHOOK_SECRET` |
+| `hardcoded-credential` | `app/docker-compose.yml` | 1 | Compose `ADMIN_PASSWORD` for the local admin (P9-12) |
 | `hardcoded-credential` | `app/docker-compose.yml` | 4 | LocalStack AWS key, before the Service Bus swap |
 | `hardcoded-credential` | `app/services/api-gateway/main.go` | 1 | Public `JWT_SECRET` default, removed by #125 |
+| `hardcoded-credential` | `app/services/api-gateway/main_test.go` | 12 | Test login passwords and signing key |
+| `hardcoded-credential` | `app/services/shipping-service/main_test.go` | 4 | Test webhook secret |
+| `hardcoded-credential` | `app/services/dashboard-api/static/index.html` | 3 | UI login from before P9-12, when no password was checked |
+| `hardcoded-credential` | `k8s/apps/README.md` | 1 | Wrong password in an example login that must fail |
+| `hardcoded-credential` | `k8s/loadtest/script.js` | 1 | k6 customer login, any password accepted |
+| `hardcoded-credential` | `k8s/data/postgres/*` | 3 | A psql variable name, not a value |
 | `servicebus-shared-access-key` | `app/docker-compose.yml` | 4 | The emulator's placeholder `SAS_KEY_VALUE` |
 | `servicebus-shared-access-key` | `app/services/*/main_test.go` | 5 | Unit test strings for 127.0.0.1:1 |
 
 Each allowlist entry names one value, the rule it may match and the files it may appear in, so the
-same value anywhere else is still reported. A control repo with three of these values in other files
-gave three findings. Tuning the rules removed four false positives: two comments listing variable
-names and a `<password>` placeholder in `k8s/data/README.md`, counted across commits. No finding
+same value anywhere else is still reported. A control repo held seven samples in files outside those
+scopes: three allowed values, a quoted value under a lowercase `client_secret` key, a bare
+`password` key, a Redis URL with an empty user, and a test password in a non-test Go file. All
+seven were reported. Tuning the rules removed false positives from comments, references such as
+`secretKey:` and `secretName:`, function calls and placeholders such as `<password>`. No finding
 looked like a real secret.
 
 ### Entra ID identities
