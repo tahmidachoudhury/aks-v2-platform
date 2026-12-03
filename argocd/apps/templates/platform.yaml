@@ -164,9 +164,12 @@ agent DaemonSet and a one-replica Deployment, each with its own values file.
 Both take the version from $otelVersion, so they never drift apart. The
 third source renders k8s/otel-collector, the ExternalSecrets both releases
 read, and serves the values files. See k8s/otel-collector/README.md.
+It sits in wave 9 with the services, the last wave, which the root never
+waits on. So a missing licence key or a failed image pull leaves only this
+Application Degraded and never holds back data or the services.
 */}}
 {{- $otelVersion := "0.184.1" }}
-{{ include "apps.head" (dict "root" . "name" "otel-collector" "wave" 5) }}
+{{ include "apps.head" (dict "root" . "name" "otel-collector" "wave" 9) }}
 spec:
   project: default
   sources:
