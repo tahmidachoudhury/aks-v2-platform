@@ -136,6 +136,8 @@ Argo CD's root waits for every Application in a wave to be Healthy. If an Extern
 
 Both secrets live in the persistent vault, so this is a one-off.
 
+Merge while the cluster is down if you can. The change to `app-role.sql` gives the `postgres-init` ConfigMap a new hash, so on a live cluster `postgres-0` restarts and the services lose Postgres until it is Ready. The image skips init scripts on a disk that holds data, so `monitor` doesn't exist until you run `app-role.sql` by hand ([data](../data/README.md#connecting)). The next morning's empty disk gets it anyway.
+
 ## Install each morning
 
 Argo CD's `otel-collector` Application installs both releases and the ExternalSecrets at wave 5, with Reloader and KEDA ([argocd](../../argocd/README.md#how-the-cluster-comes-up)). That is after the ClusterSecretStore (wave 3) and before `data` (6) and the services (9). The `postgresql` and `redis` receivers log connection errors until `data` is up a minute later, then recover on their own.
