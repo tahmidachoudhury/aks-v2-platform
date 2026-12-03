@@ -1,0 +1,258 @@
+# otel-collector
+
+**TL;DR:** The OpenTelemetry Collector, contrib 0.166.0, is the cluster's only telemetry pipeline (P11-01 #107, P11-04 #110). It runs in `platform` as two releases of chart `opentelemetry-collector` 0.184.1, both installed by Argo CD's `otel-collector` Application at wave 5. `otel-agent` is a DaemonSet that reads each node's kubelet. `otel-cluster` is one pod that reads the Kubernetes API, Postgres and Redis, and takes OTLP traces and metrics on 4317 and 4318. Both send OTLP over HTTPS to New Relic's EU endpoint, with the licence key from Key Vault. There are no logs and no New Relic agent. Every pod meets `restricted`. Collection runs every 60 s and drops IDs that change with every pod, to keep ingest small.
+
+The rulings O1 to O9 are on [#107](https://github.com/tahmidachoudhury/aks-v2-platform/issues/107). The stack choice is in [Observability](../../docs/architecture-decisions.md#observability).
+
+## What runs
+
+| Release | Kind | Pods | Receivers | Sends |
+| --- | --- | --- | --- | --- |
+| `otel-agent` | DaemonSet `otel-agent-agent` | One a node, six at most | `kubelet_stats`: node and pod CPU, memory, network and filesystem, from the node's own kubelet | Metrics |
+| `otel-cluster` | Deployment `otel-cluster`, Service `otel-cluster` | One | `k8s_cluster`: pod phase, restarts, Deployment and node state. `postgresql` and `redis`. `otlp` on 4317 (gRPC) and 4318 (HTTP) | Metrics and traces |
+
+| File | What it is |
+| --- | --- |
+| `values-agent.yaml`, `values-cluster.yaml` | Each release's values. Argo CD reads them through the `$values` ref |
+| `external-secret.yaml` | `newrelic-license-key` for both releases, and `otel-collector-data` with the Postgres monitor and Redis passwords for `otel-cluster` |
+| `kustomization.yaml` | Renders the ExternalSecrets. The values files aren't listed, so kustomize ignores them |
+
+The chart adds `-agent` to a DaemonSet's name, so the agent's DaemonSet and ConfigMap are `otel-agent-agent`. Its ServiceAccount and ClusterRole are `otel-agent`.
+
+## Why two releases
+
+Each receiver has to run in one place:
+
+- `kubelet_stats` reads one kubelet. Each pod reads only its own, through `${env:K8S_NODE_IP}:10250`, so a busy node costs only its own agent.
+- `k8s_cluster`, `postgresql` and `redis` would send every series once per pod in a DaemonSet. One replica sends each once, with no leader election.
+- The OTLP receiver needs a stable Service. Behind `otel-cluster` it is one address, and its `k8s_attributes` sees every pod, so it can name the sender of any span.
+
+The chart's presets add the receivers, processors and read-only ClusterRole rules: `kubeletMetrics` and `kubernetesAttributes` on the agent, `clusterMetrics` and `kubernetesAttributes` on the cluster release. Both releases sit in one Application, as cert-manager's chart and issuers do, so they install and roll back together. `$otelVersion` in `argocd/apps/templates/platform.yaml` pins the chart for both.
+
+## Which nodes the agent covers
+
+The agent tolerates two taints, so it runs on every node with pods:
+
+| Nodes | Taint | Why the agent goes there |
+| --- | --- | --- |
+| The three `aks-system` nodes | `CriticalAddonsOnly=true:NoSchedule` | Argo CD, CoreDNS, Cilium's operator and the AKS add-ons run there. Their CPU and memory matter most when the cluster struggles |
+| `general` (NAP, on-demand) | None | Every service, Postgres, Redis and `platform` |
+| `spot` (NAP) | `kubernetes.azure.com/scalesetpriority=spot:NoSchedule` | The worker prefers it |
+
+The DaemonSet controller adds its own tolerations for not-ready, unreachable and pressure taints. A blanket `operator: Exists` would also tolerate Cilium's startup taint, `node.cilium.io/agent-not-ready`. That taint keeps pods off a new node until Cilium can give them an address, so the agent must wait for it.
+
+`otel-cluster` has neither toleration. It runs on `general`, like the rest of `platform`.
+
+## The pipelines
+
+| | Agent | Cluster |
+| --- | --- | --- |
+| Receivers | `kubelet_stats` | `otlp`, `k8s_cluster`, `postgresql`, `redis` (metrics). `otlp` (traces) |
+| Processors | `memory_limiter`, `k8s_attributes`, `resource`, `batch` | The same |
+| Exporter | `otlp_http/newrelic` | The same |
+
+- `memory_limiter` checks every 5 s and refuses data above 80% of the container's memory limit. The chart also sets `GOMEMLIMIT` to 80% of the limit.
+- `k8s_attributes` adds the workload's name, such as `k8s.deployment.name`, which the kubelet doesn't report. The agent's watches only pods on its own node. The metadata list is the preset's, less the IDs and timestamps.
+- `resource` sets `k8s.cluster.name` to `aks-v2-platform`, which New Relic's Kubernetes views group by. It deletes every `k8s.*.uid`, `container.id` and `k8s.pod.start_time`.
+- `batch` sends at most 1,000 data points or spans a request, since New Relic refuses a payload over 1 MB.
+- `otlp_http/newrelic` sends to `https://otlp.eu01.nr-data.net` (port 443) with `api-key` from `NEW_RELIC_LICENSE_KEY` and `zstd` compression. New Relic recommends OTLP over HTTP with protobuf, and `zstd` over `gzip` ([OTLP best practices](https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/)). It converts cumulative sums to deltas itself, so there is no `cumulativetodelta` processor.
+
+There is no `resourcedetection`. The cluster name is static, so `resource` sets it, and the `aks` detector would read Azure's instance metadata from every pod.
+
+Removed from the chart's defaults: the Jaeger, Zipkin and Prometheus receivers, the debug exporter and the logs pipeline (O5). The collector's own metrics stay in the pod on 8888 and aren't exported.
+
+## Keeping ingest small (O9)
+
+- Every receiver collects every 60 s.
+- `kubelet_stats` collects node and pod metrics only. Each pod runs one container, so container metrics would repeat the pod's, and volume metrics would add a series per volume.
+- `k8s_cluster` drops `k8s.replicaset.desired` and `k8s.replicaset.available`. Each Deployment keeps three old ReplicaSets, and `k8s.deployment.*` already reports desired and available pods.
+- No UIDs, container IDs or start times. Pod names stay, since they name the pod in New Relic.
+
+This is an estimate, not a measurement: about 1,800 data points a minute for six nodes and about 70 pods. At roughly 0.5 KB each, that is about 50 MB an hour, or about 11 GB a month at 10 hours a day on 22 days. That is well inside the 100 GB free tier, before the services' traces in P11-05. Check it on New Relic's usage page after the live window.
+
+## Secrets
+
+| Secret in `platform` | Key Vault secret | Read by | Refresh |
+| --- | --- | --- | --- |
+| `newrelic-license-key`, key `license-key` | `newrelic-license-key`, set by hand | Both releases, as `NEW_RELIC_LICENSE_KEY` | Hourly |
+| `otel-collector-data`, keys `postgres-monitor-password` and `redis-password` | `postgres-monitor-password`, generated. `redis-password`, generated | `otel-cluster`, as `POSTGRES_MONITOR_PASSWORD` and `REDIS_PASSWORD` | Hourly |
+
+Tahmid sets the licence key once, from the clipboard. The command is in [keyvault](../../infra/modules/keyvault/README.md#the-new-relic-licence-key).
+
+Reloader restarts the releases that read a Secret when it changes (`secret.reloader.stakater.com/reload` on each workload). The services' Postgres and Redis copies wait for `force-sync`, so that the server moves first. The collector's don't need to: an early rotation only costs it a gap in the graphs, never a failed request. A Redis rotation is in step once `redis-0` restarts. After a monitor password rotation, run `app-role.sql` again, as for `postgres-password` ([Rotating a password](../data/README.md#rotating-a-password)).
+
+## Postgres and Redis
+
+Postgres: the `monitor` role, created by [`app-role.sql`](../data/postgres/app-role.sql). It holds `pg_monitor` and nothing else, so it reads the statistics views and can't read or write a table. Its own Key Vault secret, `postgres-monitor-password`, means the collector never holds the `app` or superuser password. The receiver keeps three connections open, one to `orders` and two to `postgres`, and opens a fourth during a scrape. `CONNECTION LIMIT 5` caps the role well inside `max_connections` ([data](../data/README.md#postgres-connections)). The server has no TLS, so the receiver sets `tls.insecure`, as the services use `sslmode=disable`.
+
+Redis: the existing `requirepass`, as the default user. Redis has no ACL user here, so the collector could run any command. It runs `INFO` only. A read-only ACL user is the fix if that ever matters.
+
+## NetworkPolicies
+
+| Policy | Namespace | Allows |
+| --- | --- | --- |
+| `allow-otel-collector` | `apps` | The nine services (`app.kubernetes.io/part-of: order-fulfilment`) out to `otel-cluster` on 4317 and 4318 |
+| `postgres` | `data` | `otel-cluster` in to Postgres on 5432, beside the services and the migration Job |
+| `redis` | `data` | `otel-cluster` in to Redis on 6379, beside api-gateway |
+
+`allow-otel-collector` is one policy in [namespaces](../namespaces/README.md#networkpolicies), beside `allow-dns`. The `part-of` label picks exactly the nine services: the migration Job and the HTTP-01 solver don't carry it. The peers pick the collector by `app.kubernetes.io/name: opentelemetry-collector` and `app.kubernetes.io/instance: otel-cluster`, so the agents get no access.
+
+`platform` has no default deny, so the collector needs no policy of its own. Default deny in `platform` is still a follow-up ([namespaces](../namespaces/README.md#networkpolicies)). It will need egress for the collector to the API server, every node on 10250, `data` on 5432 and 6379, and New Relic on 443.
+
+## Pod Security
+
+The chart's defaults break `restricted`. It sets no security context, and in a DaemonSet it puts every port on the host as a `hostPort`. Both values files set:
+
+- `runAsNonRoot: true`, user and group 10001 (the image's user), `seccompProfile: RuntimeDefault`.
+- `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `readOnlyRootFilesystem: true`.
+
+The agent opens no port, so it has no `hostPort`. It reads the kubelet with its ServiceAccount token and gets the node's IP from the downward API (`status.hostIP`). It needs no `hostNetwork` and no `hostPath`. Its only volume is its ConfigMap.
+
+The cluster CA signs the kubelet's serving certificate. AKS turns on kubelet serving certificate rotation for node pools on Kubernetes 1.27 or later ([certificate rotation](https://learn.microsoft.com/en-us/azure/aks/certificate-rotation)). So `kubelet_stats` verifies it with the ServiceAccount's CA, with no `insecure_skip_verify`. If a node's agent logs `x509` errors, its pool doesn't have rotation on. Then add `insecure_skip_verify: true` under `kubelet_stats` in `values-agent.yaml` and record why here.
+
+## Quota
+
+| Pods | Each | Count | CPU requests | Memory requests | Memory limits |
+| --- | --- | --- | --- | --- | --- |
+| `otel-agent` | 10m, 64Mi, 192Mi limit | 6 (3 system, 2 general, 1 spot) | 60m | 384Mi | 1,152Mi |
+| `otel-cluster` | 25m, 128Mi, 384Mi limit | 1 | 25m | 128Mi | 384Mi |
+| **Collector** | | **7** | **85m** | **512Mi** | **1,536Mi** |
+| Rest of `platform` ([apps](../apps/README.md#platform-quota)) | | 13 | 230m | 672Mi | 2,560Mi |
+| **Steady state** | | **20** | **315m** | **1,184Mi** | **4,096Mi** |
+| At once: cert-manager's check Job, a seventh agent while NAP replaces a node, an `otel-cluster` rollout | | +3 | +85m | +256Mi | +832Mi |
+| **Peak** | | **23 of 25** | **400m of 500m** | **1,440Mi of 2Gi** | **4,928Mi of 5Gi** |
+
+The steady state filled the old quota exactly on pods and memory limits, so one more pod would have been refused. [`quota-platform.yaml`](../namespaces/quota-platform.yaml) now allows 25 pods and 5Gi of limits. CPU and memory requests stay at 500m and 2Gi.
+
+The sizes come from the image: idle, with OTLP in and debug out, the contrib binary used 38 MiB natively on arm64. The `postgresql` and `redis` receivers at 10 s intervals held 42 MiB. The informers in `k8s_attributes` and `k8s_cluster` add to that, so the cluster release has more room. The `general` pool carries two agents and `otel-cluster`, 45m and 256Mi. The other four agents sit on the system and spot nodes. Check real use in the live window with `kubectl top`.
+
+## Before it merges
+
+Argo CD's root waits for every Application in a wave to be Healthy. If an ExternalSecret here can't find its Key Vault secret, it stays Degraded, and the root never reaches data or the services. `postgres-credentials` in `data` now also reads `postgres-monitor-password`, and without it Postgres doesn't start. So, in this order:
+
+1. Merge and apply the persistent change that generates `postgres-monitor-password` (two approvals in the `infra` environment).
+2. Set `newrelic-license-key` ([keyvault](../../infra/modules/keyvault/README.md#the-new-relic-licence-key)).
+3. Then merge this.
+
+Both secrets live in the persistent vault, so this is a one-off.
+
+Merge while the cluster is down if you can. The change to `app-role.sql` gives the `postgres-init` ConfigMap a new hash, so on a live cluster `postgres-0` restarts and the services lose Postgres until it is Ready. The image skips init scripts on a disk that holds data, so `monitor` doesn't exist until you run `app-role.sql` by hand ([data](../data/README.md#connecting)). The next morning's empty disk gets it anyway.
+
+## Install each morning
+
+Argo CD's `otel-collector` Application installs both releases and the ExternalSecrets at wave 5, with Reloader and KEDA ([argocd](../../argocd/README.md#how-the-cluster-comes-up)). That is after the ClusterSecretStore (wave 3) and before `data` (6) and the services (9). The `postgresql` and `redis` receivers log connection errors until `data` is up a minute later, then recover on their own.
+
+To upgrade, read the chart's [UPGRADING.md](https://github.com/open-telemetry/opentelemetry-helm-charts/blob/main/charts/opentelemetry-collector/UPGRADING.md) and the collector's release notes. Change `$otelVersion` in `argocd/apps/templates/platform.yaml`, and the image tag and digest in both values files. Then run the checks in [Validate](#validate).
+
+## Proving it
+
+These need a live cluster after `make up`, with both Key Vault secrets set. Run them from the repo root.
+
+```bash
+K() { kubectl --context aks-v2-platform "$@"; }
+K -n argocd get application otel-collector
+K -n platform get externalsecret newrelic-license-key otel-collector-data
+# One agent per node, every node.
+K get nodes --no-headers | wc -l
+K -n platform get daemonset otel-agent-agent -o jsonpath='{.status.numberReady}{"\n"}'
+K -n platform get pods -l app.kubernetes.io/name=opentelemetry-collector -o wide
+K -n platform top pods -l app.kubernetes.io/name=opentelemetry-collector
+# Errors from the last 10 minutes: x509 (kubelet TLS), 401 or 403 (licence
+# key), connection refused (Postgres, Redis or a NetworkPolicy).
+K -n platform logs daemonset/otel-agent-agent --since=10m | grep -iE 'error|x509|40[13]' | head
+K -n platform logs deployment/otel-cluster --since=10m | grep -iE 'error|40[13]|refused' | head
+```
+
+Expect `Synced Healthy`, both ExternalSecrets `SecretSynced`, the node count equal to `numberReady`, every pod Running with one on each node, and no error lines.
+
+Exports to New Relic, from the collector's own counters. The metrics port listens on the pod IP only, so use the API server's pod proxy:
+
+```bash
+for pod in $(K -n platform get pods -l app.kubernetes.io/name=opentelemetry-collector -o name | cut -d/ -f2); do
+  echo "== $pod"
+  K get --raw "/api/v1/namespaces/platform/pods/$pod:8888/proxy/metrics" \
+    | grep -E '^otelcol_exporter_(sent|send_failed)_(metric_points|spans)'
+done
+```
+
+Expect `sent_metric_points` above 0 and `send_failed_metric_points` at 0 or absent, for every pod.
+
+P11-04 (#110): spans reach New Relic, and the services' NetworkPolicy lets them through. P11-05 adds the SDK to the services, so send test spans from a pod in `apps` with the services' `part-of` label:
+
+```bash
+IMG=ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.166.0
+smoke() {  # $1: extra labels
+  K -n apps run "otel-smoke-$RANDOM" --rm -i --restart=Never --image=$IMG --labels="app.kubernetes.io/name=otel-smoke$1" \
+    --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":10001,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"smoke","image":"'$IMG'","args":["traces","--otlp-endpoint=otel-cluster.platform.svc.cluster.local:4317","--otlp-insecure","--traces=5","--service=otel-smoke-test"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
+}
+smoke ",app.kubernetes.io/part-of=order-fulfilment"
+smoke ""
+```
+
+Expect the first run to end with `traces generated` and no export error. Expect the second, without the label, to fail to export with a timeout, since default deny blocks it. Then in New Relic's query builder:
+
+```sql
+SELECT count(*) FROM Span WHERE service.name = 'otel-smoke-test' SINCE 15 minutes ago
+```
+
+Expect 10: five traces of two spans each.
+
+P11-01 (#107): metrics from all nine services and the data layer. In New Relic:
+
+```sql
+SELECT uniqueCount(k8s.node.name) FROM Metric WHERE k8s.cluster.name = 'aks-v2-platform' SINCE 15 minutes ago
+SELECT latest(k8s.pod.memory.working_set) FROM Metric WHERE k8s.namespace.name = 'apps' FACET k8s.deployment.name, k8s.statefulset.name SINCE 15 minutes ago
+SELECT latest(postgresql.backends) FROM Metric FACET postgresql.database.name SINCE 15 minutes ago
+SELECT latest(redis.clients.connected) FROM Metric SINCE 15 minutes ago
+```
+
+Expect the node count from above, nine services, `orders`, and a Redis client count. In the cluster, check the monitor role's connections:
+
+```bash
+K -n data exec postgres-0 -- psql -U postgres -d orders -tAc \
+  "SELECT usename, datname, count(*) FROM pg_stat_activity WHERE usename = 'monitor' GROUP BY 1, 2"
+```
+
+Expect `monitor|orders|1` and `monitor|postgres|2`.
+
+O9: after the window, open New Relic's usage page, or run:
+
+```sql
+SELECT sum(GigabytesIngested) FROM NrConsumption WHERE productLine = 'DataPlatform' FACET usageMetric SINCE 1 day ago
+```
+
+Compare the result with the estimate in [Keeping ingest small](#keeping-ingest-small-o9).
+
+## Validate
+
+Offline, from the repo root. `.github/workflows/manifests.yml` builds this folder and renders the Argo CD Application on every pull request. It doesn't render the chart, so run the rest by hand after any change here:
+
+```bash
+helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+for r in agent cluster; do
+  helm template otel-$r open-telemetry/opentelemetry-collector --version 0.184.1 -n platform \
+    -f k8s/otel-collector/values-$r.yaml --kube-version 1.37.0 > /tmp/otel-$r.yaml
+  kubeconform -strict -summary -kubernetes-version 1.37.0 \
+    -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+    /tmp/otel-$r.yaml
+  yq 'select(.kind == "ConfigMap") | .data.relay' /tmp/otel-$r.yaml > /tmp/otel-$r-relay.yaml
+done
+# The collector checks its own config. kubelet_stats reads the ServiceAccount's
+# CA at start, so the agent needs a stand-in. Docker Desktop shares only
+# your home folder, so keep it there.
+SA=$HOME/.cache/otel-sa; mkdir -p "$SA"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -out "$SA/ca.crt" -subj /CN=test -days 1 2>/dev/null
+echo test > "$SA/token"
+IMG=docker.io/otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+for r in agent cluster; do
+  docker run --rm -v "$SA":/var/run/secrets/kubernetes.io/serviceaccount:ro -e RELAY="$(cat /tmp/otel-$r-relay.yaml)" \
+    -e MY_POD_IP=127.0.0.1 -e K8S_NODE_IP=127.0.0.1 -e K8S_NODE_NAME=test \
+    -e NEW_RELIC_LICENSE_KEY=test -e POSTGRES_MONITOR_PASSWORD=test -e REDIS_PASSWORD=test \
+    "$IMG" validate --config=env:RELAY && echo "$r: valid"
+done
+rm -r "$SA"
+```
+
+Expect `Valid: 5` for the agent and `Valid: 6` for the cluster release, then `agent: valid` and `cluster: valid`. The config goes in through an environment variable because the image has no shell, and Docker Desktop doesn't share `/tmp`. The receivers refuse an empty password, so the check needs stand-ins for the Secrets too.
+
+Before installing, render each release and dry-run it against `platform`, as [namespaces](../namespaces/README.md#pod-security) describes. Expect no `violates PodSecurity` warning.

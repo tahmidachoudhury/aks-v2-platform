@@ -15,7 +15,7 @@ Argo CD applies these folders. `make up` from the repo root applies platform, fe
 1. [`node-pools`](node-pools/README.md). Nothing outside the system pool schedules without it. Argo CD tolerates the system pool's taint, so it runs first.
 2. [`namespaces`](namespaces/README.md) and [`storage`](storage/README.md). The charts install into `platform` and don't create it.
 3. [`external-secrets`](external-secrets/README.md), then its ClusterSecretStore.
-4. [`traefik`](traefik/README.md), then [`cert-manager`](cert-manager/README.md) with its ClusterIssuers, [`external-dns`](external-dns/README.md), [`reloader`](reloader/README.md) and [`keda`](keda/README.md).
+4. [`traefik`](traefik/README.md), then [`cert-manager`](cert-manager/README.md) with its ClusterIssuers, [`external-dns`](external-dns/README.md), [`reloader`](reloader/README.md), [`keda`](keda/README.md) and [`otel-collector`](otel-collector/README.md), the OpenTelemetry Collector.
 5. [`data`](data/README.md): Postgres and Redis. It needs the ClusterSecretStore and the `premium-zrs` class.
 6. [`backup`](backup/README.md): the hourly snapshot CronJob in `data`.
 7. [`migrations`](migrations/README.md): the Job that builds the schema in the empty database. If it fails, the services don't start.

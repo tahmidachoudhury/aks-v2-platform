@@ -1,6 +1,6 @@
 # argocd
 
-**TL;DR:** Argo CD deploys everything in the cluster from this repo, as an app of apps. `make up` applies [`infra/argocd`](../infra/argocd/README.md), which installs Argo CD and one root Application. The root renders the Helm chart in [`apps/`](apps), which holds 22 child Applications: one per platform component, one for data, one each for backup and migrations, and one per service. Sync waves bring them up in order, and the root waits for each wave to turn Healthy before the next. Every Application syncs automatically with prune and selfHeal, except that data never prunes. OpenTofu passes values that must stay out of this public repo, such as client IDs, as Helm values on the root. The UI is reached with `kubectl port-forward` only. To roll back one service, revert its tag bump in Git. The runbook is in [Rollback](#rollback).
+**TL;DR:** Argo CD deploys everything in the cluster from this repo, as an app of apps. `make up` applies [`infra/argocd`](../infra/argocd/README.md), which installs Argo CD and one root Application. The root renders the Helm chart in [`apps/`](apps), which holds 23 child Applications: one per platform component, one for data, one each for backup and migrations, and one per service. Sync waves bring them up in order, and the root waits for each wave to turn Healthy before the next. Every Application syncs automatically with prune and selfHeal, except that data never prunes. OpenTofu passes values that must stay out of this public repo, such as client IDs, as Helm values on the root. The UI is reached with `kubectl port-forward` only. To roll back one service, revert its tag bump in Git. The runbook is in [Rollback](#rollback).
 
 Filled by P7-01 (#73) to P7-06 (#78).
 
@@ -14,7 +14,7 @@ argocd/apps/
   values.example.yaml   example values, for helm template and kubeconform only
   templates/
     _helpers.tpl        the head and tail every child shares: wave, destination, sync policy
-    platform.yaml       node-pools to keda
+    platform.yaml       node-pools to otel-collector
     data.yaml           data, backup, migrations
     services.yaml       the nine services
 ```
@@ -34,7 +34,7 @@ Chart versions are pinned in `platform.yaml` and nowhere else. Each chart's valu
 | 2 | external-secrets | chart 2.15.0 | Its CRDs and webhook come before any store or ExternalSecret |
 | 3 | external-secrets-store | `k8s/external-secrets/store` | The ClusterSecretStore every ExternalSecret reads |
 | 4 | traefik | chart 42.4.1 | The ingress class the issuers' HTTP-01 solver uses |
-| 5 | cert-manager, external-dns, reloader, keda | charts v1.21.3, 1.23.0, 2.2.20, 2.21.1, plus `k8s/cert-manager` | cert-manager's ClusterIssuers sit one wave after its chart inside that Application. KEDA's CRDs come before the worker's ScaledObject |
+| 5 | cert-manager, external-dns, reloader, keda, otel-collector | charts v1.21.3, 1.23.0, 2.2.20, 2.21.1, 0.184.1 (twice), plus `k8s/cert-manager` and `k8s/otel-collector` | cert-manager's ClusterIssuers sit one wave after its chart inside that Application. KEDA's CRDs come before the worker's ScaledObject. The OpenTelemetry Collector is up before the data and services it reads ([otel-collector](../k8s/otel-collector/README.md)) |
 | 6 | data | `k8s/data` | Postgres and Redis. Their ExternalSecrets need the store |
 | 7 | backup | `k8s/backup` | The snapshot CronJob, once Postgres exists |
 | 8 | migrations | `k8s/migrations` | The schema, before any service starts ([migrations](../k8s/migrations/README.md)) |
@@ -76,7 +76,7 @@ Every child, and the root, has:
 - Prune, except on data. A resource dropped from Git is deleted. data never prunes, so a bad commit can't delete Postgres, Redis or their disks. Delete a resource that left `k8s/data` by hand.
 - Server-side apply. ESO's, KEDA's and cert-manager's CRDs are larger than the 256 KiB the last-applied annotation allows. From Argo CD 3.6, server-side apply also selects the server-side diff, which leaves out fields Argo CD doesn't own.
 - Retries without a limit, with backoff from 10 seconds to 3 minutes, picking up a new commit on the tracked branch as it lands (`refresh`). Auto-sync never retries a failed revision by itself, so without them a short Degraded spell, such as a webhook from the wave before still starting, would leave every later wave undeployed until the next commit. `migrations` stops after 2, since rerunning a failed SQL file only marks the version dirty again.
-- SkipDryRunOnMissingResource on the Applications whose custom resources use another Application's CRDs: the store, data, migrations and the services.
+- SkipDryRunOnMissingResource on the Applications whose custom resources use another Application's CRDs: the store, otel-collector, data, migrations and the services.
 
 ### Testing a branch
 
@@ -268,7 +268,7 @@ kubectl --context aks-v2-platform -n argocd get applications \
   -o custom-columns=NAME:.metadata.name,WAVE:.metadata.annotations.argocd\\.argoproj\\.io/sync-wave,SYNC:.status.sync.status,HEALTH:.status.health.status
 ```
 
-Expect 23 rows: `root`, which has no wave, and the 22 children with the waves in the table above.
+Expect 24 rows: `root`, which has no wave, and the 23 children with the waves in the table above. Before P11-01 added `otel-collector` there were 23.
 
 Proven on 26 Nov 2026: 23 rows, every one Synced and Healthy.
 
@@ -388,4 +388,4 @@ yq -N -r '[.metadata.name, .metadata.annotations."argocd.argoproj.io/sync-wave",
 helm template root argocd/apps -n argocd
 ```
 
-Expect `Valid: 22, Invalid: 0, Errors: 0, Skipped: 0`, the 22 rows in wave order, and the last command to fail with `missing property 'azure'`.
+Expect `Valid: 23, Invalid: 0, Errors: 0, Skipped: 0`, the 23 rows in wave order, and the last command to fail with `missing property 'azure'`.

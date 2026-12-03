@@ -47,7 +47,7 @@ Port 8080 is still open to other pods on the pod IPs. The dashboard is read-only
 - Two replicas with a PodDisruptionBudget of one unavailable, so node consolidation never takes both.
 - A zone spread with `ScheduleAnyway`: the scheduler prefers two zones but doesn't make NAP add a node to get them.
 - Requests of 50m CPU and 64Mi each, limit 256Mi. The general NodePool is capped at 4 vCPUs.
-- The `platform` ResourceQuota allows 500m of CPU requests and one LoadBalancer Service, which is this one. Everything in `platform` asks for about 230m: Traefik 100m, cert-manager 30m plus 50m for its start-up check Job, ExternalDNS 10m and External Secrets about 40m.
+- The `platform` ResourceQuota allows 500m of CPU requests and one LoadBalancer Service, which is this one. Everything in `platform` asks for about 315m, plus 50m while cert-manager's start-up check Job runs: Traefik 100m, cert-manager 30m, ExternalDNS 10m, External Secrets about 40m, Reloader 10m, KEDA 40m and the OpenTelemetry Collector 85m.
 - The system pool is tainted `CriticalAddonsOnly`, so the pods run on NAP nodes.
 - The chart's security contexts meet Pod Security `restricted`: non-root, no privilege escalation, all capabilities dropped, read-only root file system, `RuntimeDefault` seccomp.
 

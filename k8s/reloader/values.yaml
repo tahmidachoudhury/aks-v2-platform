@@ -13,7 +13,8 @@ reloader:
   ignoreConfigMaps: true
   # No namespaceSelector: the chart passes it to Reloader wrapped in literal
   # quotes. Reloader watches every namespace but acts only on workloads that
-  # carry the annotation, and only the services in apps do.
+  # carry the annotation: the services in apps and the OpenTelemetry
+  # Collector in platform.
   # A restart stamps an annotation on the pod template, not an environment
   # variable, so the container spec stays as Git has it. Reloader's docs
   # suggest this strategy for GitOps tools such as Argo CD. The annotation

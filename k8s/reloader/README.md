@@ -6,13 +6,15 @@ The services read their secrets from environment variables once, at startup. ESO
 
 ## Which rotation restarts what
 
-| Key Vault secret | Kubernetes Secret in `apps` | Refresh | Restarts |
+| Key Vault secret | Kubernetes Secret, in `apps` unless the row says | Refresh | Restarts |
 | --- | --- | --- | --- |
 | `jwt-secret` | `api-gateway` | Hourly | api-gateway |
 | `admin-password` | `api-gateway` | Hourly | api-gateway |
 | `shipping-webhook-secret` | `shipping-service` | Hourly | shipping-service |
 | `redis-password` | `api-gateway-redis` (inside `REDIS_URL`) | On `force-sync` only | api-gateway |
 | `postgres-password` | `<service>-postgres`, one per Postgres user: order, inventory, payment, notification, shipping, dashboard-api, scheduler | On `force-sync` only | All seven |
+| `newrelic-license-key` | `newrelic-license-key` in `platform` | Hourly | Both collector releases, `otel-agent` and `otel-cluster` |
+| `postgres-monitor-password`, `redis-password` | `otel-collector-data` in `platform` | Hourly | `otel-cluster` |
 
 The worker has no Secret, so nothing restarts it. The Postgres and Redis copies wait for `force-sync` because the server must take the new password first. The order is in [data](../data/README.md#rotating-a-password).
 
@@ -25,7 +27,7 @@ The worker has no Secret, so nothing restarts it. The Postgres and Redis copies 
 | `reloadStrategy` | `annotations` | Reloader stamps an annotation on the pod template, not an extra environment variable. The container spec stays as Git has it, which Reloader's docs recommend for Argo CD. The annotation isn't in Git, so selfHeal leaves it |
 | `readOnlyRootFileSystem` | `true` | The chart then mounts an `emptyDir` at `/tmp` |
 
-There is no `namespaceSelector`, since the chart passes the value to Reloader wrapped in literal quotes. Reloader watches every namespace but acts only on annotated workloads, and only the services in `apps` have the annotation.
+There is no `namespaceSelector`, since the chart passes the value to Reloader wrapped in literal quotes. Reloader watches every namespace but acts only on annotated workloads: the services in `apps` and the OpenTelemetry Collector in `platform` ([otel-collector](../otel-collector/README.md#secrets)).
 
 ## Pod Security and sizing
 

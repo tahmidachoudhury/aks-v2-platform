@@ -1,5 +1,7 @@
-# Only api-gateway uses Redis, for its rate-limit counters. default-deny in
-# k8s/namespaces blocks everyone else. Redis connects to nothing.
+# Only api-gateway uses Redis, for its rate-limit counters, and the cluster
+# collector in platform reads its INFO for metrics (k8s/otel-collector).
+# default-deny in k8s/namespaces blocks everyone else. Redis connects to
+# nothing.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -21,6 +23,17 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: api-gateway
+      ports:
+        - protocol: TCP
+          port: 6379
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opentelemetry-collector
+              app.kubernetes.io/instance: otel-cluster
       ports:
         - protocol: TCP
           port: 6379

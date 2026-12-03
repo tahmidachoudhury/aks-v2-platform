@@ -1,6 +1,6 @@
 # namespaces
 
-**TL;DR:** Three namespaces, `apps`, `data` and `platform`, all enforce the `restricted` Pod Security Standard, so each rejects a privileged pod. Each has a ResourceQuota and a LimitRange. The quotas request 2.5 CPUs and 8 GiB in total. That is sized against the `general` NodePool alone, after the AKS DaemonSets and about 1 CPU for Argo CD, because most of these pods must not run on spot. KEDA and Reloader run inside `platform`, at 50m between them. The general pool's CPU is the binding limit: P6 keeps each service pod's CPU request at or under 40m, or lowers the HPA maxima. Argo CD applies them each morning at wave 1, after the node pools and before any chart.
+**TL;DR:** Three namespaces, `apps`, `data` and `platform`, all enforce the `restricted` Pod Security Standard, so each rejects a privileged pod. Each has a ResourceQuota and a LimitRange. The quotas request 2.5 CPUs and 8 GiB in total. That is sized against the `general` NodePool alone, after the AKS DaemonSets and about 1 CPU for Argo CD, because most of these pods must not run on spot. KEDA and Reloader run inside `platform`, at 50m between them, and the OpenTelemetry Collector at 85m. The general pool's CPU is the binding limit: P6 keeps each service pod's CPU request at or under 40m, or lowers the HPA maxima. Argo CD applies them each morning at wave 1, after the node pools and before any chart.
 
 Filled by P4-07 (#54).
 
@@ -10,9 +10,9 @@ Filled by P4-07 (#54).
 | --- | --- | --- | --- |
 | `namespace-apps.yaml` | `Namespace` | `apps` | The nine services |
 | `namespace-data.yaml` | `Namespace` | `data` | Postgres and Redis |
-| `namespace-platform.yaml` | `Namespace` | `platform` | Traefik, cert-manager, ExternalDNS and External Secrets |
+| `namespace-platform.yaml` | `Namespace` | `platform` | Traefik, cert-manager, ExternalDNS, External Secrets, Reloader, KEDA and the OpenTelemetry Collector |
 | `quota-<namespace>.yaml` | `ResourceQuota`, `LimitRange` | The namespace's name | Caps the namespace and gives containers default requests |
-| `networkpolicy-<namespace>.yaml` | `NetworkPolicy` | `default-deny`, `allow-dns` | `apps` and `data` only. Blocks all traffic in and out, then lets every pod reach CoreDNS |
+| `networkpolicy-<namespace>.yaml` | `NetworkPolicy` | `default-deny`, `allow-dns`, and `allow-otel-collector` in `apps` | `apps` and `data` only. Blocks all traffic in and out, then lets every pod reach CoreDNS, and the nine services reach the collector |
 
 ## Who owns the namespaces
 
@@ -52,7 +52,7 @@ Per namespace:
 
 - `apps`: the services are Go binaries on ports above 1024, so they need nothing special. P6 sets the security context on each Deployment.
 - `data`: the official `postgres` and `redis` images start as root and drop to user 999. The StatefulSets start them as 999 directly with `runAsUser: 999`, `runAsGroup: 999` and `fsGroup: 999`, so the disk is writable. Postgres then skips its `chown` step. Point `PGDATA` at a subdirectory of the mount, since the disk's root holds `lost+found` and `initdb` needs an empty directory.
-- `platform`: current Traefik, cert-manager, ExternalDNS and External Secrets charts set a `restricted` security context by default. Traefik listens on 8000 and 8443 inside the pod, so it needs no extra capability. Check each chart before installing it, as below.
+- `platform`: current Traefik, cert-manager, ExternalDNS and External Secrets charts set a `restricted` security context by default. Traefik listens on 8000 and 8443 inside the pod, so it needs no extra capability. The OpenTelemetry Collector chart sets none, and puts a DaemonSet's ports on the host, so its values set the context and close the ports ([otel-collector](../otel-collector/README.md#pod-security)). Check each chart before installing it, as below.
 
 To check a chart before you install it, render it and dry-run it against the namespace:
 
@@ -65,9 +65,9 @@ Pods that break `restricted` fail with `violates PodSecurity "restricted:latest"
 
 ## NetworkPolicies
 
-`apps` and `data` start from default deny, added by P6-08 (#69). `default-deny` selects every pod and lists both directions with no rules, so nothing gets in or out. `allow-dns` lets every pod reach CoreDNS (`k8s-app: kube-dns` in `kube-system`) on 53, UDP and TCP. Every other path is an allow rule next to the workload that needs it: each service's base in [apps](../apps/README.md#networkpolicies), Postgres and Redis in [data](../data/README.md#networkpolicies), the snapshot CronJob in [backup](../backup/README.md) and the migration Job in [migrations](../migrations/README.md).
+`apps` and `data` start from default deny, added by P6-08 (#69). `default-deny` selects every pod and lists both directions with no rules, so nothing gets in or out. `allow-dns` lets every pod reach CoreDNS (`k8s-app: kube-dns` in `kube-system`) on 53, UDP and TCP. `allow-otel-collector`, in `apps` only, lets the nine services (`app.kubernetes.io/part-of: order-fulfilment`) send OTLP to the collector in `platform` on 4317 and 4318. Like `allow-dns`, it is the same rule for every pod it covers, so it lives here once ([otel-collector](../otel-collector/README.md#networkpolicies)). Every other path is an allow rule next to the workload that needs it: each service's base in [apps](../apps/README.md#networkpolicies), Postgres and Redis in [data](../data/README.md#networkpolicies), the snapshot CronJob in [backup](../backup/README.md) and the migration Job in [migrations](../migrations/README.md).
 
-`platform` has no policy yet, so its components talk freely. That is a follow-up.
+`platform` has no policy yet, so its components talk freely. That is a follow-up. The collector relies on it for its egress to the kubelets, the API server, `data` and New Relic.
 
 They live here, not with the workloads, because they belong to the namespace: Argo CD applies them with the namespaces, before anything runs in them. Cilium enforces them.
 
@@ -90,7 +90,7 @@ The quotas total 2,500m. If all three namespaces use their full CPU quota and no
 
 Memory depends on the sizes Karpenter picks. `Standard_D2s_v6` has 8 GiB and `Standard_D2nls_v6` 4 GiB. AKS keeps a quarter of each node's memory and a 100Mi eviction threshold ([node resource reservations](https://learn.microsoft.com/en-us/azure/aks/node-resource-reservations)), and the DaemonSets take a little more. So `general` holds about 11 GiB for pods on two `Standard_D2s_v6`, about 8 GiB on one of each, and roughly 5.5 GiB on two `Standard_D2nls_v6`.
 
-Today's requests come to about 3 GiB with every service at its HPA maximum: 1,824Mi in `apps` ([apps](../apps/README.md#quotas)), 576Mi in `data` for Postgres and Redis, and 672Mi in `platform`. That fits all three shapes, and leaves about 2.5 GiB for Argo CD even on two `Standard_D2nls_v6`. The quotas admit 8 GiB of requests plus Argo CD's, though, and only two `Standard_D2s_v6` hold that. On one of each, or two `Standard_D2nls_v6`, pods go `Pending` on memory before CPU as the namespaces fill towards their quotas.
+Today's requests on `general` come to about 3.3 GiB with every service at its HPA maximum: 1,824Mi in `apps` ([apps](../apps/README.md#quotas)), 576Mi in `data` for Postgres and Redis, and 928Mi of `platform`'s 1,184Mi. The other 256Mi is the collector's four agents on the system and spot nodes. It fits all three shapes, and leaves about 2 GiB for Argo CD even on two `Standard_D2nls_v6`. The quotas admit 8 GiB of requests plus Argo CD's, though, and only two `Standard_D2s_v6` hold that. On one of each, or two `Standard_D2nls_v6`, pods go `Pending` on memory before CPU as the namespaces fill towards their quotas.
 
 Karpenter takes `Standard_D2s_v6` where it can, since it is cheaper, but zone 1 offers only `Standard_D2nls_v6` ([node-pools](../node-pools/README.md#sizes-and-limits)). Nothing else ties a node to a zone: the data disks are ZRS. So the pair depends on why the second node starts. Started only for pods with no zone preference, such as Postgres or Redis, it is the cheapest offering, a `Standard_D2s_v6` in zone 2 or 3. Pods that prefer a zone spread steer it too, since Karpenter tries a preference as a requirement first. Traefik's two replicas in `platform` have one ([traefik](../traefik/values.yaml)), and so does every app pod, so a node started for them can also land in zone 1. Started for the five's second replicas, their zone preference narrows it to one zone with the fewest of their pods. Upstream Karpenter picks that zone from the tied ones in no fixed order, not by price ([topologygroup.go](https://github.com/kubernetes-sigs/karpenter/blob/748b37cd5562a3a545faf738f48f3fff313e2190/pkg/controllers/provisioning/scheduling/topologygroup.go#L273-L296), [topology.go](https://github.com/kubernetes-sigs/karpenter/blob/748b37cd5562a3a545faf738f48f3fff313e2190/pkg/controllers/provisioning/scheduling/topology.go#L237-L245)), so when the first node is in zone 2 or 3 the second can land in zone 1, on a `Standard_D2nls_v6`. On 25 Nov 2026 the first came up as a `Standard_D2s_v6` in `uksouth-3` during the `platform` installs, and the second as a `Standard_D2nls_v6` in `uksouth-1` when the five's second replicas were held back. Either pair occurs. Two `Standard_D2nls_v6` needs both nodes in zone 1, or no `Standard_D2s_v6` capacity in zones 2 and 3.
 
@@ -100,8 +100,8 @@ Karpenter takes `Standard_D2s_v6` where it can, since it is cheaper, but zone 1 
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `apps` | 1250m | 4Gi | 10Gi | 40 | 0 | n/a | 0 |
 | `data` | 750m | 2Gi | 6Gi | 10 | 4 | 64Gi | 0 |
-| `platform` | 500m | 2Gi | 4Gi | 20 | 0 | n/a | 1 |
-| Total | 2500m | 8Gi | 20Gi | | | | |
+| `platform` | 500m | 2Gi | 5Gi | 25 | 0 | n/a | 1 |
+| Total | 2500m | 8Gi | 21Gi | | | | |
 
 ### CPU budget
 
@@ -110,12 +110,13 @@ The binding limit is the `general` pool's CPU. The quotas only split it between 
 - `apps`: P6 sets each service pod's CPU request at 40m or less. The [Autoscaling](../../docs/architecture-decisions.md#autoscaling) maximums add up to 26 pods, and 26 x 40m is 1,040m. That leaves 210m for one service's rolling update at a time and cert-manager's HTTP-01 solver pod (10m). The LimitRange default request is 40m to match. HPAs scale at 70% of the request, so at 40m a pod scales out at 28m.
 - If P6 needs larger requests, it lowers the HPA maximums so the sum of `maxReplicas` x request stays at or under about 1,050m. At 60m, for example, 17 pods fit, not 26. The quota refuses pods past its limit and the HPA reports `FailedCreate`, so maximums above the budget never take effect.
 - `data`: Postgres requests up to 250m and Redis up to 100m. The restore drill's second Postgres then fits: 600m of 750m.
-- `platform`: the charts request 230m: Traefik 2 x 50m, cert-manager 3 x 10m, External Secrets 4 x 10m, ExternalDNS 10m, Reloader 10m, and KEDA's operator and metrics server 2 x 20m. That is 13 of 20 pods. cert-manager's startupapicheck Job adds 50m and a pod while it runs. The full table is in [apps](../apps/README.md#platform-quota).
+- `platform`: the charts request 315m: Traefik 2 x 50m, cert-manager 3 x 10m, External Secrets 4 x 10m, ExternalDNS 10m, Reloader 10m, KEDA's operator and metrics server 2 x 20m, and the OpenTelemetry Collector 85m, six agents at 10m and one cluster pod at 25m. That is 20 of 25 pods. Three agents run on the system pool and one on spot, so 275m of it lands on `general`. cert-manager's startupapicheck Job adds 50m and a pod while it runs. The full table is in [apps](../apps/README.md#platform-quota).
 
 ### Memory and other limits
 
 - `apps` `limits.memory` is 10Gi. The 26 pods at the HPA maximums plus a 25% rolling surge (9 more), at the 256Mi default limit, come to 8,960Mi.
 - `data` `limits.memory` is 6Gi, so two Postgres containers and Redis all fit at the 2Gi per-container maximum during the restore drill.
+- `platform` `limits.memory` is 5Gi and `pods` 25. The collector's agent runs a pod on every node, and the old 4Gi and 20 pods held exactly the steady state, with no room for a rollout ([otel-collector](../otel-collector/README.md#quota)).
 - Memory requests decide where pods fit. Limits sit above them so pods can burst.
 - There is no `limits.cpu`. A CPU quota forces a CPU limit on every container, and a CPU limit throttles a pod even when the node is idle.
 - Only `data` has PVCs, since only Postgres and Redis keep state. Only Traefik has a LoadBalancer Service, since a second one would add a public IP.
