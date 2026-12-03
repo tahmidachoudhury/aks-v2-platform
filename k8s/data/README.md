@@ -11,9 +11,9 @@ Filled by P5-01 (#55), P5-02 (#56) and P5-03 (#57). The decision to run Postgres
 | `priorityclass.yaml` | `PriorityClass` | `data-critical` | Lets Postgres and Redis preempt app pods |
 | `postgres/statefulset.yaml` | `StatefulSet` | `postgres` | One replica, volumeClaimTemplate `data`, so the PVC is `data-postgres-0` |
 | `postgres/service.yaml` | `Service` (headless) | `postgres` | `postgres.data.svc.cluster.local:5432` |
-| `postgres/external-secret.yaml` | `ExternalSecret` | `postgres-credentials` | Key Vault `postgres-password` into Secret `postgres-credentials`, key `password`. Syncs once, then only on `force-sync` |
+| `postgres/external-secret.yaml` | `ExternalSecret` | `postgres-credentials` | Key Vault `postgres-password` into Secret `postgres-credentials`, key `password`, and `postgres-monitor-password` into key `monitor-password`. Syncs once, then only on `force-sync` |
 | `postgres/pdb.yaml` | `PodDisruptionBudget` | `postgres` | `maxUnavailable: 0` |
-| `postgres/app-role.sql` | `ConfigMap` `postgres-init` | | Creates or updates the `app` role and its password. Run on first start, and by hand for a rotation or a failed first init |
+| `postgres/app-role.sql` | `ConfigMap` `postgres-init` | | Creates or updates the `app` and `monitor` roles and their passwords. Run on first start, and by hand for a rotation or a failed first init |
 | `redis/statefulset.yaml` | `StatefulSet` | `redis` | One replica, volumeClaimTemplate `data`, so the PVC is `data-redis-0` |
 | `redis/service.yaml` | `Service` (headless) | `redis` | `redis.data.svc.cluster.local:6379` |
 | `redis/external-secret.yaml` | `ExternalSecret` | `redis-credentials` | Key Vault `redis-password` into Secret `redis-credentials`, key `password`. Syncs once, then only on `force-sync` |
@@ -48,10 +48,11 @@ Postgres users:
 
 - `postgres`, the superuser. Use it from inside the pod, where local connections need no password: `kubectl -n data exec postgres-0 -- psql -U postgres -d orders`.
 - `app`, the role all seven services use. It owns `orders`, so it can create tables, which the migration Job needs.
+- `monitor`, the role the OpenTelemetry Collector reads metrics as. It holds `pg_monitor` and nothing else, so it reads the statistics views but no table, and it may open 5 connections at most ([otel-collector](../otel-collector/README.md#postgres-and-redis)).
 
-Both use the `postgres-password` value, since the vault holds one Postgres secret ([keyvault](../../infra/modules/keyvault/README.md)). Remote connections need the password (`scram-sha-256`). Only connections from inside the pod are trusted.
+`postgres` and `app` use the `postgres-password` value. `monitor` has its own, `postgres-monitor-password`, so the collector never holds the other two ([keyvault](../../infra/modules/keyvault/README.md)). Remote connections need the password (`scram-sha-256`). Only connections from inside the pod are trusted.
 
-`app-role.sql` sets both up, and is safe to run any number of times. It creates `app` if it is missing, sets both passwords from the mounted Secret file, and gives `app` the `orders` database. Two callers run it:
+`app-role.sql` sets all three up, and is safe to run any number of times. It creates `app` and `monitor` if they are missing, sets the passwords from the mounted Secret files, gives `app` the `orders` database and grants `monitor` `pg_monitor`. Two callers run it:
 
 - The image, from `/docker-entrypoint-initdb.d`, on the first start against an empty disk.
 - You, through `kubectl exec`, for a rotated password or a failed first init. The image never runs init scripts again once `PGDATA` holds data, so a first start that failed partway could leave the pod Ready with no `app` role. Each morning's empty disk needs nothing, since the image runs it then. From the repo root:
@@ -121,9 +122,11 @@ Next morning there is nothing to do: the new cluster starts from empty disks and
 
 `jwt-secret`, `admin-password` and `shipping-webhook-secret` need none of this. Their ExternalSecrets refresh hourly and Reloader rolls api-gateway or shipping-service on its own ([reloader](../reloader/README.md)).
 
+`postgres-monitor-password` needs step 2 only, waiting on `/etc/postgres-credentials/monitor-password` in place of `password`. Nothing in `apps` reads it. The collector's copy refreshes hourly and Reloader restarts `otel-cluster`, so until both sides match it logs failed scrapes and New Relic shows a gap ([otel-collector](../otel-collector/README.md#secrets)). A Redis rotation reaches the collector the same way.
+
 ## NetworkPolicies
 
-`data` denies all traffic by default ([namespaces](../namespaces/README.md#networkpolicies)). Postgres lets in only the seven services that use `orders` and the migration Job, all in `apps`, by their `app.kubernetes.io/name`. Redis lets in only api-gateway. Neither connects out.
+`data` denies all traffic by default ([namespaces](../namespaces/README.md#networkpolicies)). Postgres lets in only the seven services that use `orders` and the migration Job, all in `apps`, by their `app.kubernetes.io/name`. Redis lets in only api-gateway. Both also let in the OpenTelemetry Collector's `otel-cluster` pod from `platform`, for metrics ([otel-collector](../otel-collector/README.md#networkpolicies)). Neither connects out.
 
 Nothing else in `data` needs the pod network to reach them. `app-role.sql`, the restore drill and the acceptance tests below run `psql` and `redis-cli` through `kubectl exec`, which goes through the kubelet. `psql -h postgres.data.svc.cluster.local` from inside `postgres-0` resolves to the pod's own address and never leaves it. The snapshot CronJob talks only to the API server, through its own policy in [backup](../backup/README.md).
 
@@ -199,7 +202,7 @@ P6-09 (#70) raised it from 300 to 350, so every service can sit at its HPA maxim
 | `max_connections` | 350 |
 | Less Postgres's 3 reserved superuser slots | **347 for `app`** |
 
-That leaves 5 for `psql` sessions as `app`. The superuser keeps its own 3. The worst case holds for one rollout at a time, which is what [apps](../apps/README.md#rollouts) asks for at high replica counts. Each further surge pod of a 25-connection service adds 25.
+That leaves 5 for `psql` sessions as `app`, and the `monitor` role can take all 5: the collector keeps 3 open and its `CONNECTION LIMIT` is 5. So at the worst case, use the superuser from inside the pod, which keeps its own 3. The worst case holds for one rollout at a time, which is what [apps](../apps/README.md#rollouts) asks for at high replica counts. Each further surge pod of a 25-connection service adds 25.
 
 **Accepted limit: several rollouts at once.** Argo CD syncs every changed service together, so their rollouts overlap. At the HPA maximums the `apps` quota admits at most four surge pods at a time ([apps](../apps/README.md#quotas)). The four biggest pools add 25 + 25 + 25 + 15 = 90, so the worst case becomes 315 + 90 + 2 = 407, past the 347 `app` can use. It needs every pool saturated at its HPA maximum during a multi-service rollout. This sandbox accepts that, rather than splitting the merges or raising the limit further. The connections that fail get `too many clients`, and those pods turn unready until connections free up. To stay clear, roll one service at a time when replicas are high. A Postgres password rotation also rolls all seven users together, but only when someone force-syncs their Secrets ([Rotating a password](#rotating-a-password)), so it can wait for a quiet moment. The pools open connections only under load, so 315 needs every service saturated at once. Past the limit, a service gets `too many clients` on new connections and its readiness check fails until connections free up.
 

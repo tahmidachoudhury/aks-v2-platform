@@ -37,3 +37,35 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+---
+# Every service may send traces and metrics to the cluster collector in
+# platform, on OTLP gRPC 4317 and OTLP HTTP 4318 (P11-05). One policy for
+# the nine, as allow-dns is for every pod: the rule is the same for each,
+# and app.kubernetes.io/part-of picks the nine services and nothing else
+# (k8s/apps/components/service). The collector's side needs no rule, since
+# platform has no default deny.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-otel-collector
+  namespace: apps
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: order-fulfilment
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opentelemetry-collector
+              app.kubernetes.io/instance: otel-cluster
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318

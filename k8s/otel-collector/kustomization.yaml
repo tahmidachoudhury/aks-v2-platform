@@ -1,0 +1,9 @@
+# The Secrets both collector releases read. Argo CD's otel-collector
+# Application renders this folder as its third source, which also serves
+# values-agent.yaml and values-cluster.yaml to the two chart releases.
+# kustomize ignores the values files, since they aren't listed here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: platform
+resources:
+  - external-secret.yaml

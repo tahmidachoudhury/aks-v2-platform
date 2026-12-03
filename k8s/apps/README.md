@@ -309,6 +309,7 @@ The client's address survives the trip. Traefik's Service has `externalTrafficPo
 | worker | Nothing | Azure |
 | scheduler | Nothing | Postgres, order-service on 8081, inventory-service on 8082 |
 | HTTP-01 solver (`acme.cert-manager.io/http01-solver`) | Traefik, on 8089 | Nothing |
+| All nine (`allow-otel-collector` in [namespaces](../namespaces/README.md#networkpolicies)) | As above | Also the OpenTelemetry Collector, `otel-cluster` in `platform`, on 4317 and 4318 |
 
 The other side of each pair is in the same place: Postgres and Redis allow their callers in `data` ([data](../data/README.md#networkpolicies)), the migration Job's policy lets it out to Postgres ([migrations](../migrations/README.md)), and the snapshot CronJob's lets it reach the API server ([backup](../backup/README.md)).
 
@@ -316,7 +317,8 @@ The other side of each pair is in the same place: Postgres and Redis allow their
 - **The solver.** cert-manager starts HTTP-01 solver pods in the Ingress's namespace, `apps`. Without the solver rule, default-deny drops Let's Encrypt's challenge at the pod and no certificate is ever issued.
 - **The worker** calls no service today: its handlers only log. When they start calling services, add an egress rule here and an ingress rule on each service it calls.
 - **Labels are the boundary.** A pod labelled `app.kubernetes.io/name: api-gateway` gets the gateway's access. Only those who can create pods in `apps` can do that, so RBAC on pod creation is the control that backs this up.
-- **`platform` has no policies yet.** Traefik, cert-manager, ExternalDNS, External Secrets and Reloader talk freely. Adding default deny there is a follow-up.
+- **`platform` has no policies yet.** Traefik, cert-manager, ExternalDNS, External Secrets, Reloader, KEDA and the OpenTelemetry Collector talk freely. Adding default deny there is a follow-up.
+- **The collector rule is shared.** Every service gets the same egress to the collector for P11-05's traces and metrics, so it is one policy beside `allow-dns`, not a rule in each base ([otel-collector](../otel-collector/README.md#networkpolicies)).
 
 Kubelet probes come from the node, not a pod. Cilium lets a node reach its own pods by default (`allow-localhost`), so default deny leaves the probes working. The live checks below confirm it, since every pod would go unready if it didn't.
 
@@ -347,9 +349,10 @@ It holds. The 150m left is room for three more surge pods, so at the maximums at
 | ExternalDNS | 1 | 10m | 32Mi | 128Mi |
 | Reloader | 1 | 10m | 32Mi | 128Mi |
 | KEDA operator and metrics server | 2 | 40m | 160Mi | 512Mi |
-| **Total** | **13 of 20** | **230m of 500m** | **672Mi of 2Gi** | **2,560Mi of 4Gi** |
+| OpenTelemetry Collector: six agents, one a node, and `otel-cluster` | 7 | 85m | 512Mi | 1,536Mi |
+| **Total** | **20 of 25** | **315m of 500m** | **1,184Mi of 2Gi** | **4,096Mi of 5Gi** |
 
-While it runs, cert-manager's startupapicheck Job adds one pod, 50m, 64Mi and a 256Mi limit, from the LimitRange defaults.
+While it runs, cert-manager's startupapicheck Job adds one pod, 50m, 64Mi and a 256Mi limit, from the LimitRange defaults. The collector's own peak, with a seventh agent and a rollout, is in [otel-collector](../otel-collector/README.md#quota).
 
 ## Morning apply
 

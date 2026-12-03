@@ -157,3 +157,34 @@ spec:
     - {{- include "apps.repo" . | nindent 6 }}
       ref: values
   {{- include "apps.tail" (dict "namespace" "platform") | nindent 2 }}
+---
+{{- /*
+The OpenTelemetry Collector (P11-01, P11-04): two releases of one chart, an
+agent DaemonSet and a one-replica Deployment, each with its own values file.
+Both take the version from $otelVersion, so they never drift apart. The
+third source renders k8s/otel-collector, the ExternalSecrets both releases
+read, and serves the values files. See k8s/otel-collector/README.md.
+*/}}
+{{- $otelVersion := "0.184.1" }}
+{{ include "apps.head" (dict "root" . "name" "otel-collector" "wave" 5) }}
+spec:
+  project: default
+  sources:
+    - repoURL: https://open-telemetry.github.io/opentelemetry-helm-charts
+      chart: opentelemetry-collector
+      targetRevision: {{ $otelVersion }}
+      helm:
+        releaseName: otel-agent
+        valueFiles:
+          - $values/k8s/otel-collector/values-agent.yaml
+    - repoURL: https://open-telemetry.github.io/opentelemetry-helm-charts
+      chart: opentelemetry-collector
+      targetRevision: {{ $otelVersion }}
+      helm:
+        releaseName: otel-cluster
+        valueFiles:
+          - $values/k8s/otel-collector/values-cluster.yaml
+    - {{- include "apps.repo" . | nindent 6 }}
+      path: k8s/otel-collector
+      ref: values
+  {{- include "apps.tail" (dict "namespace" "platform" "skipDryRun" true) | nindent 2 }}

@@ -1,7 +1,10 @@
-# Traefik, cert-manager, ExternalDNS, External Secrets, Reloader and KEDA:
-# 13 small pods requesting 230m CPU in all (k8s/apps/README.md, platform
-# quota). One LoadBalancer Service, Traefik's. No PVCs: cert-manager keeps
-# certificates in Secrets.
+# Traefik, cert-manager, ExternalDNS, External Secrets, Reloader, KEDA and
+# the OpenTelemetry Collector: 20 small pods requesting 315m CPU in all
+# (k8s/apps/README.md, platform quota). The collector's agent runs one pod a
+# node, six at most. pods and limits.memory leave room on top for
+# cert-manager's check Job, a seventh agent while NAP replaces a node, and
+# a collector rollout, all at once. One LoadBalancer
+# Service, Traefik's. No PVCs: cert-manager keeps certificates in Secrets.
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -11,8 +14,8 @@ spec:
   hard:
     requests.cpu: 500m
     requests.memory: 2Gi
-    limits.memory: 4Gi
-    pods: "20"
+    limits.memory: 5Gi
+    pods: "25"
     persistentvolumeclaims: "0"
     services.loadbalancers: "1"
 ---
