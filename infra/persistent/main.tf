@@ -46,13 +46,16 @@ module "keyvault" {
   allowed_ip_ranges = var.key_vault_allowed_ip_ranges
 
   # Every secret the services read, from app/services and the service
-  # catalogue. Bump a number to rotate that secret. See the module README.
+  # catalogue, and the Postgres monitoring role's password, which the
+  # OpenTelemetry Collector reads (P11-01). Bump a number to rotate that
+  # secret. See the module README.
   generated_secrets = {
-    postgres-password       = 2
-    jwt-secret              = 2
-    shipping-webhook-secret = 2
-    redis-password          = 1
-    admin-password          = 1
+    postgres-password         = 2
+    jwt-secret                = 2
+    shipping-webhook-secret   = 2
+    redis-password            = 1
+    admin-password            = 1
+    postgres-monitor-password = 1
   }
 
   # Everyone who applies: the operators by hand and CI's infra identity.
