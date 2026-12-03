@@ -375,6 +375,10 @@ default access-key mode, Send was greyed out.
 
 - The dead-letter count went from 0 to 1 after exactly three logged deliveries of the same message
   ID, 0.2 s apart.
+- A peek of the dead-letter queue in the Explorer showed the message with `deadLetterReason`
+  `MaxDeliveryCountExceeded`, description "Message could not be consumed after 3 delivery
+  attempts.", `deliveryCount` 3, body `p9-06 poison: not json` (`text/plain`, 22 B), enqueued at
+  10:19:15.797 UTC, with the queue's one-hour time-to-live.
 - The re-sent copy kept the message ID and dead-lettered again after three more deliveries. The
   original stayed in the dead-letter queue, so the count read 2. The purge left 0.
 - Afterwards the queue's role assignments were three Azure Service Bus Data Senders, one Data
@@ -387,8 +391,6 @@ default access-key mode, Send was greyed out.
   10:19:18 its `abandoned_carts` job logged `Cancelled 625 abandoned orders`, the pending orders k6
   left in P9-03. So the three deliveries went to three different pods. By the re-send KEDA was back
   to 1 pod, and that pod took all three.
-- The dead-letter reason wasn't read from the portal. `MaxDeliveryCountExceeded` is inferred from
-  exactly 3 logged deliveries against `max_delivery_count` 3, not seen.
 - The optional replay of an expired message (D16) was skipped for time. A replay that succeeds is
   still untested.
 - `kubectl logs -l` prints only the last 10 lines of each pod by default. Add `--tail=-1` to see
