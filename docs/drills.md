@@ -1,7 +1,7 @@
 # Drills
 
-**TL;DR:** This page holds the evidence for the P9 drills, one section per card. Eleven of the
-twelve have passed, on 2 and 3 December 2026. P9-09 is the only pending card. P9-10, the secrets
+**TL;DR:** This page holds the evidence for the P9 drills, one section per card. All twelve
+have passed, on 2 and 3 December 2026. P9-10, the secrets
 audit, found no leaked secret in any public ref and no long-lived credential beyond the accepted
 GitHub App key. Six live drills passed on the cluster in session A, on 2 December:
 
@@ -24,6 +24,11 @@ Four more passed in session B, on 3 December:
 - P9-06: a message that isn't JSON dead-lettered after three deliveries. The
   [dead-letter runbook](../infra/modules/servicebus/README.md#dead-letter-runbook) now covers
   inspecting, replaying and discarding.
+
+The last one passed in session C, also on 3 December:
+
+- P9-09: with the uksouth-2 user node cordoned, Postgres and Redis came back in uksouth-1 with their
+  data, 43 s from delete to Ready.
 
 Each drill records its date, what was run, the result and how long it took, with links to the README
 commands it used and to its evidence. All times are UTC. Screenshots go in
@@ -520,7 +525,61 @@ the apply to the last rollout took about 3 minutes.
 
 ## P9-09: Test zone failure and pod rescheduling
 
-Status: Pending. Card [#94](https://github.com/tahmidachoudhury/aks-v2-platform/issues/94).
+Status: Passed on 3 December 2026. Card
+[#94](https://github.com/tahmidachoudhury/aks-v2-platform/issues/94).
+
+The zone holding Postgres and Redis lost its only user node to a cordon, and both pods came back in
+another zone with their data (D22, D23). The steps follow
+[Zones](../k8s/data/README.md#zones-zrs-against-lrs) in the data README. The cluster came up for
+this card alone in session C, from the Makefile's roots.
+
+### What was run
+
+The two `general` NAP nodes, both on-demand, were in uksouth-2 and uksouth-1. Both data pods ran on
+the uksouth-2 node. The three system nodes, one per zone, carry `CriticalAddonsOnly:NoSchedule`.
+Postgres needs on-demand capacity and has no toleration, so only the two `general` nodes could take
+it.
+
+Both PVCs use the `premium-zrs` StorageClass. `az disk show` read `Premium_ZRS` with no zones, and
+each PV's node affinity allows uksouth-1 to 4 and the empty zone, so no single-zone term.
+
+At 12:30:32 a drill customer placed five orders through a port-forward to api-gateway, since the
+public host is back on the staging certificate. The orders table then read count 5 and max id 5,
+and the drill recorded an md5 over each `id:status:total`. Redis got a sentinel key,
+`p9-09-sentinel`, set to `set-122953`.
+
+| After the delete | Time | Event |
+| --- | --- | --- |
+| -1 s | 12:31:10 | `kubectl cordon` the uksouth-2 `general` node, the zone's only user node |
+| 0 s | 12:31:11 | `kubectl -n data delete pod postgres-0`, then `redis-0`. Postgres's budget refuses eviction, so delete, not drain |
+| +23 s | 12:31:34 | `AttachVolume.Attach succeeded` for both volumes |
+| +35 s | 12:31:47 | `redis-0` Ready on the uksouth-1 `general` node |
+| +43 s | 12:31:54 | `postgres-0` Ready on the same node |
+| +47 s | 12:31:58 | `kubectl uncordon` |
+| +76 s | 12:32:27 | All 23 Applications Synced and Healthy again |
+
+### Result
+
+- Both pods came back in uksouth-1, from uksouth-2. The events show `SuccessfulAttachVolume`, and
+  both VolumeAttachments name the uksouth-1 node, attached.
+- The checksum matched: count 5, max id 5 and the same md5. The sentinel key returned
+  `set-122953`, and `appendonly` read `yes`.
+- Delete to Ready took 43 s for Postgres and 35 s for Redis. P5-03's move on 20 November took 170 s.
+- No pod went Pending, and the scheduler preempted nothing. The uksouth-1 node had room for both
+  data pods, so `data-critical` didn't need to preempt.
+- All 15 app pods stayed Ready with 0 restarts. A new order through the gateway returned 201 after
+  the move.
+
+### Deviations
+
+- Eight Applications showed Progressing for about 15 s after the move, while the services'
+  readiness checks caught up with Postgres. All 23 were Healthy by 12:32:27.
+- The zone wasn't fully drained, only cordoned. A drain of the uksouth-2 node would leave the five
+  hard-spread services' pods from it Pending. The pool's 4 vCPU limit and the subscription's
+  standard vCPU quota leave no room for a third `general` node
+  ([Disruption and spread](../k8s/apps/README.md#disruption-and-spread),
+  [#179](https://github.com/tahmidachoudhury/aks-v2-platform/issues/179)). That case wasn't run
+  again live.
 
 ## P9-10: Audit for hardcoded secrets and long-lived credentials
 
