@@ -1,9 +1,9 @@
 # Drills
 
-**TL;DR:** This page holds the evidence for the P9 drills, one section per card. Seven of the
-twelve have passed, all on 2 December 2026. P9-10, the secrets audit, found no leaked secret in any
-public ref and no long-lived credential beyond the accepted GitHub App key. Six live drills passed
-on the cluster in session A:
+**TL;DR:** This page holds the evidence for the P9 drills, one section per card. Eleven of the
+twelve have passed, on 2 and 3 December 2026. P9-09 is the only pending card. P9-10, the secrets
+audit, found no leaked secret in any public ref and no long-lived credential beyond the accepted
+GitHub App key. Six live drills passed on the cluster in session A, on 2 December:
 
 - P9-01: all nine services Ready and all 23 Applications Synced and Healthy on the Go 1.27 images.
 - P9-11: a payment-service change built, pushed and redeployed payment-service and nothing else.
@@ -13,7 +13,17 @@ on the cluster in session A:
 - P9-08: the Postgres password rotated, and exactly the seven expected workloads restarted.
 - P9-12: admin login checks a password from Key Vault, and the JWT key rotated.
 
-P9-02, P9-03, P9-06, P9-07 and P9-09 are pending.
+Four more passed in session B, on 3 December:
+
+- P9-02: an order went from pending to delivered through the dashboard on the public host, under a
+  production certificate.
+- P9-03: Postgres and Redis kept their data through a pod delete under k6. New orders failed for
+  about 26 s.
+- P9-07: with payment-service at zero for two minutes, orders were still created and the order
+  reached delivered. Payment calls hung instead of failing fast.
+- P9-06: a message that isn't JSON dead-lettered after three deliveries. The
+  [dead-letter runbook](../infra/modules/servicebus/README.md#dead-letter-runbook) now covers
+  inspecting, replaying and discarding.
 
 Each drill records its date, what was run, the result and how long it took, with links to the README
 commands it used and to its evidence. All times are UTC. Screenshots go in
@@ -82,11 +92,138 @@ port-forward. The kubectl output above stands in for it.
 
 ## P9-02: Run the end-to-end flow through the dashboard
 
-Status: Pending. Card [#87](https://github.com/tahmidachoudhury/aks-v2-platform/issues/87).
+Status: Passed on 3 December 2026. Card
+[#87](https://github.com/tahmidachoudhury/aks-v2-platform/issues/87).
+
+The first drill of session B. One order went from pending to delivered in the dashboard on the
+public host. Between the steps, admin API calls through the gateway reserved the stock, charged the
+order and created the shipment (D5). For this session only, PR
+[#239](https://github.com/tahmidachoudhury/aks-v2-platform/pull/239) moved the Ingress to the
+`letsencrypt-production` issuer before `make up`, and
+[#252](https://github.com/tahmidachoudhury/aks-v2-platform/pull/252) moved it back afterwards (D6).
+
+### What was run
+
+`make up` ([Daily routine](../infra/README.md#daily-routine)) applied platform, 40 to add, from
+09:05:16 to 09:14:11. It then applied argocd, 3 to add, from 09:14:37 to 09:15:48. All 23
+Applications read Synced and Healthy at 09:30:57, 15 min 9 s after the argocd apply, on `41cfdff`.
+The 14 app pods ran with 0 restarts.
+
+The admin logged in to the dashboard with the password from Key Vault
+([Admin login](../k8s/apps/README.md#admin-login)). At 09:38 it added product `p902-mug`, stock 20
+at £12.50, and then placed order 1 for two of them, £25.00. Each status step was a click on the
+Orders tab. The reserve, charge and shipment calls went to `/api/inventory/reserve`,
+`/api/payments/charge` and `/api/shipping/shipments` on the public host with the admin token.
+
+| Time | Event |
+| --- | --- |
+| 09:39:33 | Order 1 created, `pending` |
+| 09:39:42 | `confirmed` |
+| 09:41:00 | Reserve, 201. The reservation expires at 09:56:00 |
+| 09:41:14 | `processing` |
+| 09:41:21 | Charge, 201, `completed`, GBP 25 by card |
+| 09:41:26 | `shipped` |
+| 09:41:33 | Shipment, 201: shipment 1, `royal-mail`, due 8 December |
+| 09:42:21 | `delivered` |
+
+The status times come from the order's `order_events` rows. From order to delivered took 2 min 48 s.
+
+### Screenshots
+
+| Step | Screenshot |
+| --- | --- |
+| Product added | [p9-02-1-product-added.jpg](screenshots/drills/p9-02-1-product-added.jpg) |
+| Order 1 placed, `pending` | [p9-02-2-order-pending.jpg](screenshots/drills/p9-02-2-order-pending.jpg) |
+| `confirmed` | [p9-02-3-order-confirmed.jpg](screenshots/drills/p9-02-3-order-confirmed.jpg) |
+| `processing` | [p9-02-4-order-processing.png](screenshots/drills/p9-02-4-order-processing.png) |
+| `shipped` | [p9-02-5-order-shipped.jpg](screenshots/drills/p9-02-5-order-shipped.jpg) |
+| `delivered` | [p9-02-6-order-delivered.jpg](screenshots/drills/p9-02-6-order-delivered.jpg) |
+| Inventory tab: 2 reserved, 18 available | [p9-02-7-inventory.jpg](screenshots/drills/p9-02-7-inventory.jpg) |
+| Payments tab: the charge and revenue rows | [p9-02-8-payments.jpg](screenshots/drills/p9-02-8-payments.jpg) |
+| Shipping tab: shipment 1 | [p9-02-9-shipping.jpg](screenshots/drills/p9-02-9-shipping.jpg) |
+
+### Result
+
+- `curl` to the public host with no `-k` returned 200, with `ssl_verify_result` 0. The issuer read
+  `C=US, O=Let's Encrypt, CN=YR1`, with no `(STAGING)`. The certificate is valid to 3 March 2027.
+  The Ingress named `letsencrypt-production`, and its Certificate `api-gateway-tls` was Ready.
+- The order's `order_events` rows read `pending`, `confirmed`, `processing`, `shipped` and
+  `delivered`, in that order. The worker processed all 7 of the order's events: `order.created`,
+  four `order.status_changed`, `payment.completed` and `shipment.created`. It logged no abandon or
+  error line.
+- The database held one reservation (active, quantity 2), one completed payment with two ledger rows
+  (a charge debit of 25 and a revenue credit of 25) and one shipment.
+
+### Deviations
+
+- The gateway's rate limit got in the way. It allows 100 requests a minute per client IP
+  ([api-gateway](service-catalogue.md#api-gateway)). One logged-in dashboard tab sends 12 requests
+  every 10 s, 6 data loads and 6 health probes, so about 72 a minute. With two tabs open, the
+  counter rose by 26 in 12 s. Several clicks and page loads got 429 `rate limit exceeded`. The
+  dashboard draws a 429 as empty data, such as 0 orders, "No orders yet" or "No shipments", not as
+  an error. The first Place Order click and the first `delivered` click got 429 and were retried.
+- The browser was driven by Claude in Chrome. Tahmid typed the admin password himself.
+- The shipment stays `label_created` after the order is delivered. Nothing links the order's status
+  to the shipment's.
+- As the card expected,
+  [#134](https://github.com/tahmidachoudhury/aks-v2-platform/issues/134) showed. The reservation
+  expired at 09:56:00, after the order was delivered at 09:42:21. The scheduler's
+  `expire_reservations` job marked it expired, and `p902-mug` went from 2 reserved to 0 with stock
+  still 20. So the delivered mugs count as available again. Noted, not fixed.
 
 ## P9-03: Prove persistence across pod restarts
 
-Status: Pending. Card [#88](https://github.com/tahmidachoudhury/aks-v2-platform/issues/88).
+Status: Passed on 3 December 2026. Card
+[#88](https://github.com/tahmidachoudhury/aks-v2-platform/issues/88).
+
+Postgres and Redis were deleted together under k6 load, with order 1 from P9-02 in the database (D7,
+D8). The checks follow P5-01 and P5-02 in the data README's
+[Acceptance test](../k8s/data/README.md#acceptance-test). The same evidence covers
+[#115](https://github.com/tahmidachoudhury/aks-v2-platform/issues/115) (P11-09, kill Postgres
+live), as D8 ruled.
+
+### What was run
+
+At 09:43:50 the orders table read count 1 and max id 1, and an md5 over each `id:status` was
+recorded. At 09:43:52 a sentinel key, `p9-03-sentinel`, was set in Redis to `set-094352`, and
+`appendonly` read `yes`. The 15 app pods had 0 restarts.
+
+`make loadtest DURATION=5m RATE=10` ([Run it](../k8s/loadtest/README.md#run-it)) started at
+09:44:27. Alongside it, a probe loop sent a customer `POST /api/orders/` every 5 s with a 5 s
+timeout.
+
+| After the delete | Time | Event |
+| --- | --- | --- |
+| 0 s | 09:45:42 | `kubectl -n data delete pod postgres-0 redis-0` |
+| +1 s | | Probe timed out at 5 s with no response |
+| +13 s | 09:45:56 | `postgres-0` Ready |
+| +13 s | | Probe timed out at 5 s with no response |
+| +26 s | 09:46:11 | First 201 on `POST /api/orders/` |
+| +30 s | 09:46:12 | `redis-0` Ready |
+
+New orders failed for about 26 s, from the delete to the first 201.
+
+### Result
+
+- Over the rows with id up to 1, the checksum matched: count 1, max id 1 and the same md5. The rows
+  after them are k6's.
+- The sentinel key returned `set-094352`, and `appendonly` read `yes`. Redis's `/data` held only
+  `appendonlydir` (`base.rdb`, `incr.aof` and the manifest) and `lost+found`.
+- Order 1 still read `delivered`, checked through the gateway (see Deviations).
+- `postgres-0` and `redis-0` came back as new pods. All 15 app pods kept their names and UIDs, had
+  0 restarts and turned Ready on their own.
+- The k6 Job failed (`BackoffLimitExceeded`) and all three pods exited 99, as expected.
+  `http_req_failed` was 10 of 6,252, 10 of 6,252 and 10 of 6,251, so 30 of 18,755. All 30 were on
+  the "order created" check, the only k6 step that needs Postgres. Page loads and logins all passed.
+
+### Deviations
+
+- The dashboard lists only the newest 100 orders, since order-service's list query has `LIMIT 100`.
+  After k6's 722 orders, order 1 couldn't show there. So at 09:54:39 an admin `GET /api/orders/1`
+  through the gateway on the public host checked it instead: 200, status `delivered`.
+- The outage was shorter than the card expected, and looked different. The card planned for about
+  a minute of 502s. New orders failed for about 26 s, and the probes hung until their timeout
+  instead of getting a 502.
 
 ## P9-04: Test a zero-downtime rollout under load
 
@@ -203,11 +340,129 @@ covers T0 to T5, not the clean-up.
 
 ## P9-06: Test dead-lettering after repeated failures
 
-Status: Pending. Card [#91](https://github.com/tahmidachoudhury/aks-v2-platform/issues/91).
+Status: Passed on 3 December 2026. Card
+[#91](https://github.com/tahmidachoudhury/aks-v2-platform/issues/91).
+
+A message whose body isn't JSON was sent to `order-events` from the portal's Service Bus Explorer.
+The worker abandons a message it can't parse, and `max_delivery_count` is 3
+([Queue](../infra/modules/servicebus/README.md#queue)), so the third delivery dead-letters it.
+Access was temporary, as D15 ruled. The steps are now written up as the
+[Dead-letter runbook](../infra/modules/servicebus/README.md#dead-letter-runbook).
+
+### What was run
+
+Before the drill, the queue's roles were five service principals: three Data Senders, one Data
+Receiver and `id-keda` as Data Owner. The firewall was Deny with one IP rule. The queue read 0
+dead-lettered after P9-07.
+
+| Time | Event |
+| --- | --- |
+| 10:04:49 | Temporary access: Azure Service Bus Data Owner on the queue for Tahmid's account, and his IP as a second namespace IP rule |
+| about 10:19:18 | Tahmid sent `p9-06 poison: not json` as `text/plain` |
+| 10:19:18.997 to 10:19:19.213 | Three worker pods in turn logged `Failed to parse event: invalid character 'p' looking for beginning of value`, then `Abandoned message`, for deliveries 1, 2 and 3 |
+| 10:19:32 | Queue: 0 active, 1 dead-lettered |
+| about 10:32 | "Re-send selected messages" from the dead-letter queue |
+| 10:32:13.890 to 10:32:13.952 | One worker pod logged the same parse error and `Abandoned message` for deliveries 1, 2 and 3 |
+| 10:32:38 | Queue: 0 active, 2 dead-lettered |
+| about 10:35 | Tahmid ran "Purge messages" on the dead-letter queue |
+| 10:36 | Tahmid's role assignment and IP rule removed |
+| 10:36:08 | Queue: 0 active, 0 dead-lettered |
+
+The Explorer needed "Switch to Microsoft Entra authentication", since local auth is off. In the
+default access-key mode, Send was greyed out.
+
+### Result
+
+- The dead-letter count went from 0 to 1 after exactly three logged deliveries of the same message
+  ID, 0.2 s apart.
+- A peek of the dead-letter queue in the Explorer showed the message with `deadLetterReason`
+  `MaxDeliveryCountExceeded`, description "Message could not be consumed after 3 delivery
+  attempts.", `deliveryCount` 3, body `p9-06 poison: not json` (`text/plain`, 22 B), enqueued at
+  10:19:15.797 UTC, with the queue's one-hour time-to-live.
+- The re-sent copy kept the message ID and dead-lettered again after three more deliveries. The
+  original stayed in the dead-letter queue, so the count read 2. The purge left 0.
+- Afterwards the queue's role assignments were three Azure Service Bus Data Senders, one Data
+  Receiver and one Data Owner (`id-keda`), all service principals. The firewall was Deny with one IP
+  rule, the cluster's egress IP.
+
+### Deviations
+
+- KEDA had just scaled the worker from 1 to 4 and then 5 pods for a burst from the scheduler. At
+  10:19:18 its `abandoned_carts` job logged `Cancelled 625 abandoned orders`, the pending orders k6
+  left in P9-03. So the three deliveries went to three different pods. By the re-send KEDA was back
+  to 1 pod, and that pod took all three.
+- The optional replay of an expired message (D16) was skipped for time. A replay that succeeds is
+  still untested.
+- `kubectl logs -l` prints only the last 10 lines of each pod by default. Add `--tail=-1` to see
+  every delivery.
 
 ## P9-07: Test payment-service outage behaviour
 
-Status: Pending. Card [#92](https://github.com/tahmidachoudhury/aks-v2-platform/issues/92).
+Status: Passed on 3 December 2026. Card
+[#92](https://github.com/tahmidachoudhury/aks-v2-platform/issues/92).
+
+payment-service was scaled to zero for about two minutes while an order moved forward (D17, D18).
+Nothing on the order path calls payment-service yet, since the worker only logs, so this records
+what callers see.
+
+### What was run
+
+A loop on the laptop sent three calls every 3 s, each with a 5 s timeout: a customer
+`POST /api/orders/`, a customer `GET /api/payments/ledger` and an admin
+`POST /api/payments/charge`. It stepped order 748, confirmed beforehand. This was the second run.
+The first is under Deviations.
+
+| Time | Event |
+| --- | --- |
+| 09:59:23 | T0: `kubectl -n apps scale deploy/payment-service --replicas=0` |
+| 09:59:24 to 09:59:33 | The ledger and charge calls still succeeded while the old pods shut down |
+| 09:59:47 | The ledger and charge calls timed out at 5 s with no response. They did in every round until the scale-up |
+| 10:00:00 | Order 748 stepped to `processing`, 200 |
+| 10:00:13 | Stepped to `shipped`, 200 |
+| 10:00:27 | 0 payment-service pods. The HPA read `ScalingActive=False` (`ScalingDisabled`), desired 0. Argo CD read payment-service Synced and Healthy, since Git sets no replicas |
+| 10:01:41 | Scaled back to 2, T0 + 138 s |
+| 10:01:49 | Ledger 200 and charge 201 again |
+| 10:01:50 | 2/2 Ready, 9 s after the scale-up |
+| 10:02:28 | Stepped to `delivered`, 200 |
+
+### Result
+
+- `POST /api/orders/` returned 201 in every round, before, during and after the outage. Order 748
+  reached `delivered`.
+- Payment calls failed while payment-service was at zero, but they hung instead of getting a 502
+  (see Deviations). They succeeded again from 10:01:49.
+- After the drill, each of the 29 completed payments had exactly two ledger rows. 3 more had failed
+  with no ledger rows, from payment-service's random 1-in-10 decline (402). The `order-events`
+  queue read 0 active and 0 dead-lettered.
+- The HPA stopped while the Deployment was at zero and resumed after. Just after the scale-up it
+  read `FailedGetResourceMetric` until the new pods had metrics. Argo CD showed payment-service
+  Synced and Degraded for that window, as in
+  [#249](https://github.com/tahmidachoudhury/aks-v2-platform/issues/249).
+
+### Finding for P10-08
+
+This stands as planned (D17). Once the worker calls `/charge`, a failed call abandons the message,
+Service Bus redelivers it at once, and `max_delivery_count` is 3. A two-minute payment outage would
+then dead-letter every event within seconds. P9-06 saw three deliveries in 0.2 s. Re-run this card
+when the worker orchestration card lands.
+
+### Deviations
+
+- Run 1, from 09:55:32 to 09:58:13, had a script bug. The shell brace-expanded the status-step JSON
+  into two half bodies, so every step got 400 and none reached the API. Its payment-side results
+  matched run 2. Order 724, used in run 1, was left at `processing` after being stepped by hand
+  while debugging.
+- The loop probed every 3 s, not every 2 s as the card said. That kept the laptop under the
+  gateway's 100 requests a minute per IP.
+- The loop's timing skipped the `delivered` step during the outage, so it was sent at 10:02:28,
+  after the outage.
+- The card expected payment calls to get 502 `service unavailable` from the gateway. They hung until
+  the 5 s client timeout instead. In a separate timing from 10:02:38 to 10:03:29, with
+  payment-service at zero again and its pods gone, one admin charge with a 90 s client timeout got a
+  502 after 31 s. The body was `Bad Gateway`, Traefik's page, not the gateway's JSON. The gateway's
+  reverse proxy sets no dial timeout of its own, so Go's default of 30 s applies, and the gateway's
+  `WriteTimeout` is also 30 s. The connection drops and Traefik answers. A short dial timeout in the
+  gateway's proxy transport is a follow-up.
 
 ## P9-08: Test secret rotation
 
