@@ -40,7 +40,55 @@ The settings match the local emulator in [`app/servicebus-emulator/Config.json`]
 | `lock_duration` | `PT1M` | The Azure default. The handlers take milliseconds, and a minute gives a stuck one time before Service Bus redelivers |
 | Duplicate detection, sessions, partitioning | Off | Nothing in the app uses them. Duplicate detection and sessions can only be set when the queue is created |
 
-The dead-letter queue is `order-events/$deadletterqueue`. Nothing reads it yet.
+The dead-letter queue is `order-events/$deadletterqueue`. Nothing reads it automatically. When its count isn't 0, follow the runbook below.
+
+### Dead-letter runbook
+
+A message lands in the DLQ for one of two reasons. `MaxDeliveryCountExceeded` means the worker abandoned it three times. `TTLExpiredException` means nobody completed it within the hour, such as during a worker outage. Proven in [P9-06](../../../docs/drills.md#p9-06-test-dead-lettering-after-repeated-failures) on 3 December 2026.
+
+Check the count. It is a management-plane read, so it works from anywhere:
+
+```bash
+az servicebus queue show -g rg-aks-v2-platform --namespace-name <namespace> -n order-events \
+  --query countDetails.deadLetterMessageCount
+```
+
+**1. Get temporary access.** Your account has no data role, and your IP is outside the [firewall](#firewall). Give yourself Azure Service Bus Data Owner on the queue, and add your IP as a second namespace IP rule. `<queue-id>` is the module's `queue_id` output, or `az servicebus queue show ... --query id -o tsv`.
+
+```bash
+ME=$(az ad signed-in-user show --query id -o tsv)
+az role assignment create --assignee-object-id "$ME" --assignee-principal-type User \
+  --role "Azure Service Bus Data Owner" --scope <queue-id>
+az servicebus namespace network-rule-set ip-rule add -g rg-aks-v2-platform --namespace-name <namespace> \
+  --ip-rule ip-address=<your-ip> action=Allow
+```
+
+**2. Open the Explorer.** In the portal, open the namespace, then the `order-events` queue, then Service Bus Explorer. Local auth is off, so choose "Switch to Microsoft Entra authentication". In the default access-key mode, Send and the rest are greyed out.
+
+**3. Peek the DLQ.** On the dead-letter tab, peek from the start. For each message, note its ID, enqueued time, delivery count, `DeadLetterReason`, `DeadLetterErrorDescription` and body. Then find the ID in the worker's log. Without `--tail=-1`, `kubectl logs -l` prints only the last 10 lines of each pod:
+
+```bash
+kubectl -n apps logs -l app.kubernetes.io/name=worker --prefix --tail=-1 | grep <message-id>
+```
+
+**4. Replay or discard.**
+
+| What happened | Do |
+| --- | --- |
+| It expired, or the handler failed during an outage, such as a downstream service being down | Replay it once the cause is fixed. Select it and choose "Re-send selected messages". The copy keeps the message ID. The original stays in the DLQ, so purge it once the copy is processed |
+| The worker logged `Failed to parse event` | Discard it. Record the message ID and a SHA-256 of the body first, such as `pbpaste \| shasum -a 256` after copying the body. Then purge. A replay would only dead-letter it again |
+
+"Purge messages" empties the whole DLQ, so record every message in it first. Then check the count reads 0.
+
+**5. Remove the access.** Remove both, even if you stopped early. `make down` would delete them with the namespace anyway.
+
+```bash
+az role assignment delete --assignee "$ME" --role "Azure Service Bus Data Owner" --scope <queue-id>
+az servicebus namespace network-rule-set ip-rule remove -g rg-aks-v2-platform --namespace-name <namespace> \
+  --ip-rule ip-address=<your-ip>
+```
+
+Afterwards `az role assignment list --scope <queue-id>` should list three Data Senders, one Data Receiver and `id-keda` as Data Owner, all service principals. `az servicebus namespace network-rule-set show` should read Deny with one IP rule, the cluster's egress IP.
 
 ## Firewall
 
@@ -57,7 +105,7 @@ The namespace waits for the cluster, so it comes up a few minutes later than it 
 Things to know:
 
 - Azure applies IP rules to AMQP on 5671 and HTTPS on 443, so they cover the SDK and the REST API.
-- Your laptop is outside the firewall. The portal's Service Bus Explorer and any local `azservicebus` client get an unauthorised error that doesn't mention the firewall. Run checks from a pod in the cluster.
+- Your laptop is outside the firewall. The portal's Service Bus Explorer and any local `azservicebus` client get an unauthorised error that doesn't mention the firewall. Run checks from a pod in the cluster, or add your IP for a while as in the [Dead-letter runbook](#dead-letter-runbook).
 - The portal shows the Networking page only for Premium namespaces. Read the rules with `az servicebus namespace network-rule-set show`.
 - The firewall can't tell pods apart. Every pod and node shares the egress IP. Entra ID roles decide who can send and receive.
 - If the cluster's outbound IP changes during the day, a `tofu apply` updates the rule.
