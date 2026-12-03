@@ -14,7 +14,7 @@ metadata:
   labels:
     app.kubernetes.io/name: api-gateway
   annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-production
+    cert-manager.io/cluster-issuer: letsencrypt-staging
 spec:
   ingressClassName: traefik
   tls:
