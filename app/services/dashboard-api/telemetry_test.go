@@ -4,14 +4,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -30,7 +33,7 @@ func recordTelemetry(t *testing.T) (*tracetest.InMemoryExporter, *sdkmetric.Manu
 	spans := tracetest.NewInMemoryExporter()
 	metrics := sdkmetric.NewManualReader()
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
-	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(metrics)))
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(append([]sdkmetric.Option{sdkmetric.WithReader(metrics)}, meterViews...)...))
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	t.Cleanup(func() {
 		otel.SetTracerProvider(tracenoop.NewTracerProvider())
@@ -189,6 +192,75 @@ func TestRedactingExporter(t *testing.T) {
 		if len(s.Attributes) == 0 {
 			t.Errorf("%s span has no attributes left, want the method and status", s.SpanKind)
 		}
+	}
+}
+
+// An error's text never leaves a span, in an event or the status, since it
+// can hold a URL with an email in it.
+func TestRedactingExporterErrors(t *testing.T) {
+	spans := tracetest.NewInMemoryExporter()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(redactingExporter{spans})))
+	t.Cleanup(func() { otel.SetTracerProvider(tracenoop.NewTracerProvider()) })
+
+	err := &url.Error{Op: "Get", URL: "http://payment-service:8083/balance/alice@example.com", Err: errors.New("context deadline exceeded")}
+	_, span := otel.Tracer("test").Start(context.Background(), "call")
+	span.RecordError(err, trace.WithStackTrace(true))
+	span.SetStatus(codes.Error, err.Error())
+	span.End()
+
+	got := spans.GetSpans()
+	if len(got) != 1 {
+		t.Fatalf("got %d spans, want 1", len(got))
+	}
+	s := got[0]
+	if s.Status.Code != codes.Error || s.Status.Description != "" {
+		t.Errorf("status = %v %q, want Error with no description", s.Status.Code, s.Status.Description)
+	}
+	if len(s.Events) != 1 {
+		t.Fatalf("got %d events, want the exception", len(s.Events))
+	}
+	for _, kv := range s.Events[0].Attributes {
+		if strings.Contains(kv.Value.Emit(), "alice") || kv.Key == "exception.stacktrace" {
+			t.Errorf("exception event keeps %s = %s", kv.Key, kv.Value.Emit())
+		}
+	}
+}
+
+// The server duration carries no server.address or server.port, so a caller
+// can't start new series by changing the Host header.
+func TestServerAddressDropped(t *testing.T) {
+	_, metrics := recordTelemetry(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {})
+	h := instrument(mux)
+	for _, host := range []string{"a.example:1234", "b.example:5678"} {
+		req := httptest.NewRequest(http.MethodGet, "/orders", nil)
+		req.Host = host
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := metrics.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	points := 0
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "http.server.request.duration" {
+				continue
+			}
+			for _, dp := range m.Data.(metricdata.Histogram[float64]).DataPoints {
+				points++
+				for _, key := range []attribute.Key{"server.address", "server.port"} {
+					if v, ok := dp.Attributes.Value(key); ok {
+						t.Errorf("server duration keeps %s = %s", key, v.Emit())
+					}
+				}
+			}
+		}
+	}
+	if points != 1 {
+		t.Errorf("got %d server duration series, want 1 for both hosts", points)
 	}
 }
 

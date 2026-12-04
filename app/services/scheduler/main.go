@@ -26,7 +26,7 @@ var (
 	running sync.Map
 
 	db         *sql.DB
-	httpClient = &http.Client{Timeout: 10 * time.Second, Transport: tracedTransport(http.DefaultTransport)}
+	httpClient = &http.Client{Timeout: 10 * time.Second}
 	services   map[string]string
 )
 
@@ -61,6 +61,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to set up telemetry: %v", err)
 	}
+	// Traced only now: otelhttp takes the providers when it builds the
+	// transport, so it must come after setupTelemetry.
+	httpClient.Transport = tracedTransport(http.DefaultTransport)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

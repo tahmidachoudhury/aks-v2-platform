@@ -512,6 +512,43 @@ func TestProxyTracing(t *testing.T) {
 	}
 }
 
+// A caller's baggage stops at the gateway. Its traceparent goes on, so the
+// backend joins the caller's trace.
+func TestDropBaggage(t *testing.T) {
+	recordTelemetry(t)
+	type got struct{ traceparent, baggage string }
+	seen := make(chan got, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- got{r.Header.Get("traceparent"), r.Header.Get("baggage")}
+	}))
+	t.Cleanup(backend.Close)
+	routeAllTo(t, backend.URL)
+	mux, err := newMux(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := dropBaggage(instrument(mux))
+
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	req := httptest.NewRequest(http.MethodGet, "/api/orders/42", nil)
+	req.Header.Set("Authorization", "Bearer "+validToken(t))
+	req.Header.Set("traceparent", "00-"+traceID+"-00f067aa0ba902b7-01")
+	req.Header.Set("baggage", "user=alice@example.com")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+
+	g := <-seen
+	if g.baggage != "" {
+		t.Errorf("the backend got baggage %q, want none", g.baggage)
+	}
+	if !strings.Contains(g.traceparent, traceID) {
+		t.Errorf("the backend got traceparent %q, want the caller's trace %s", g.traceparent, traceID)
+	}
+}
+
 func TestNewMuxBadURL(t *testing.T) {
 	if _, err := newMux("://bad"); err == nil {
 		t.Error("newMux accepted an invalid dashboard URL")

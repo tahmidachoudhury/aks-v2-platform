@@ -54,16 +54,8 @@ func setupTelemetry() (func(context.Context), error) {
 		return nil, err
 	}
 	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(redactingExporter{traces}))
-	// One reader every 60s, the default (O9). RED needs only the request
-	// duration histograms, which carry the count, so the body size histograms
-	// are dropped to keep ingest small.
-	mp := sdkmetric.NewMeterProvider(
-		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metrics)),
-		sdkmetric.WithView(sdkmetric.NewView(
-			sdkmetric.Instrument{Name: "http.*.body.size"},
-			sdkmetric.Stream{Aggregation: sdkmetric.AggregationDrop{}},
-		)),
-	)
+	// One reader every 60s, the default (O9).
+	mp := sdkmetric.NewMeterProvider(append([]sdkmetric.Option{sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metrics))}, meterViews...)...)
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
 	log.Printf("Telemetry exporting to %s", endpoint)
@@ -75,6 +67,22 @@ func setupTelemetry() (func(context.Context), error) {
 			log.Printf("telemetry flush error: %v", err)
 		}
 	}, nil
+}
+
+// meterViews keep the metrics small (O9). RED needs only the request
+// duration histograms, which carry the count, so the body size histograms
+// are dropped. otelhttp takes server.address and server.port on the server
+// duration from the request's Host header, which the caller sets at the
+// public gateway, so each new value would start a new series. Both go.
+var meterViews = []sdkmetric.Option{
+	sdkmetric.WithView(sdkmetric.NewView(
+		sdkmetric.Instrument{Name: "http.*.body.size"},
+		sdkmetric.Stream{Aggregation: sdkmetric.AggregationDrop{}},
+	)),
+	sdkmetric.WithView(sdkmetric.NewView(
+		sdkmetric.Instrument{Name: "http.server.request.duration"},
+		sdkmetric.Stream{AttributeFilter: attribute.NewDenyKeysFilter("server.address", "server.port")},
+	)),
 }
 
 // otelhttp records these on its spans. Each can name a person: a path or
@@ -111,6 +119,33 @@ func (s redactedSpan) Attributes() []attribute.KeyValue {
 		}
 	}
 	return kept
+}
+
+// Events keeps each event but drops the error text RecordError stores. An
+// error can hold the same data: a *url.Error carries the whole URL, query
+// included. exception.type stays, so the failure still shows.
+func (s redactedSpan) Events() []sdktrace.Event {
+	events := s.ReadOnlySpan.Events()
+	out := make([]sdktrace.Event, len(events))
+	for i, ev := range events {
+		var kept []attribute.KeyValue
+		for _, kv := range ev.Attributes {
+			if kv.Key != "exception.message" && kv.Key != "exception.stacktrace" {
+				kept = append(kept, kv)
+			}
+		}
+		ev.Attributes = kept
+		out[i] = ev
+	}
+	return out
+}
+
+// Status keeps the code and drops the description, which is often the same
+// error text.
+func (s redactedSpan) Status() sdktrace.Status {
+	st := s.ReadOnlySpan.Status()
+	st.Description = ""
+	return st
 }
 
 // instrument gives each request through h a server span and RED metrics,

@@ -41,8 +41,9 @@ var (
 	shuttingDown atomic.Bool
 
 	// Every proxied request goes through this, so the service behind it joins
-	// the request's trace
-	upstream = tracedTransport(http.DefaultTransport)
+	// the request's trace. newMux builds it, after the telemetry providers
+	// are set: otelhttp takes them when it builds the transport.
+	upstream http.RoundTripper
 )
 
 func main() {
@@ -104,7 +105,7 @@ func main() {
 	log.Printf("API Gateway starting, drain delay %s", drainDelay)
 	server := &http.Server{
 		Addr:         ":" + port,
-		Handler:      instrument(mux),
+		Handler:      dropBaggage(instrument(mux)),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
@@ -152,7 +153,19 @@ func newRoutes(dashboardURL string) map[string]string {
 	}
 }
 
+// dropBaggage removes a caller's baggage header before the request is traced
+// or proxied. The gateway is public, and nothing here reads baggage, so a
+// caller can't push data through every service and into the queue. It still
+// accepts traceparent, which lets one test put a whole order in one trace.
+func dropBaggage(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("Baggage")
+		next.ServeHTTP(w, r)
+	})
+}
+
 func newMux(dashboardURL string) (*http.ServeMux, error) {
+	upstream = tracedTransport(http.DefaultTransport)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/healthz", handleHealth)
