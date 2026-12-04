@@ -841,3 +841,38 @@ api-gateway ExternalSecret made Reloader roll the gateway, generation 5 to 6, do
   paths is a follow-up.
 - Argo CD showed api-gateway Degraded for about a minute after C's ConfigMap rollout, because the
   HPA had no metrics for the new pods yet. It turned Healthy on its own.
+
+## P11-03: A test alert reaches email
+
+Status: Passed on 4 December 2026. Card
+[#109](https://github.com/tahmidachoudhury/aks-v2-platform/issues/109), with the alerts from
+[`infra/newrelic`](../infra/newrelic/README.md) ([#265](https://github.com/tahmidachoudhury/aks-v2-platform/pull/265)).
+
+### What was run
+
+New Relic's own test went through the email channel at 16:10:52 UTC and returned `SUCCESS`. Tahmid
+got the email.
+
+Then a real issue, following the [dead-letter runbook](../infra/modules/servicebus/README.md#dead-letter-runbook).
+At 16:20:49 Tahmid got Azure Service Bus Data Owner on `order-events` and his IP on the namespace
+firewall. He sent one message with the body `not json` from the portal's Service Bus Explorer.
+
+| Time (UTC) | What happened |
+| --- | --- |
+| 16:24:34 | The worker logged `Failed to parse event` and abandoned message `22f49c495447456aa0f08e36e0a7195d` for the third time. Service Bus dead-lettered it |
+| 16:31:10 | The issue "Service Bus dead-letter queue not empty" opened. Tahmid got the email |
+| About 16:37 | Tahmid purged the dead-letter queue. The count read 0 |
+| 16:38:09 | His role and IP rule were removed. The namespace kept one IP rule |
+| 16:49:24 | The issue closed on its own |
+
+### Result
+
+- The issue opened 6 min 36 s after the message was dead-lettered: the 5-minute threshold plus
+  ingest delay.
+- It closed 10 to 11 minutes after the count read 0.
+- The discarded body hashed to SHA-256 `7ccfa1fbf3940e6f0c0375d87c0f9235a50514e14cb427bdfaf5077987b26ccf`.
+
+### Deviations
+
+- The test notification went through New Relic's API (`aiNotificationsTestChannelById`), not the
+  Destinations page.
