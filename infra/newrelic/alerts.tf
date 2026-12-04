@@ -44,7 +44,7 @@ locals {
       name        = "Service Bus dead-letter queue not empty"
       description = "A queue has dead-lettered messages. Follow the dead-letter runbook in infra/modules/servicebus/README.md."
       anchor      = "dead-lettered-messages"
-      query       = "SELECT max(azure_deadletteredmessages_average) FROM Metric FACET metadata_EntityName"
+      query       = "SELECT max(azure_deadletteredmessages_average) FROM Metric WHERE metadata_EntityName != '-NamespaceOnlyMetric-' FACET metadata_EntityName"
       operator    = "above"
       threshold   = 0
       duration    = 300
@@ -53,7 +53,7 @@ locals {
     }
     pvc_fill = {
       name        = "PVC above 80% full"
-      description = "The Postgres or Redis disk has been more than 80% full for 15 minutes. See Disk fill in the README."
+      description = "The Postgres or Redis disk has been more than 80% full for 15 minutes. See PVC fill in infra/newrelic/README.md."
       anchor      = "pvc-fill"
       query       = "SELECT 100 * (1 - min(k8s.volume.available) / max(k8s.volume.capacity)) FROM Metric WHERE k8s.volume.type = 'persistentVolumeClaim' FACET k8s.persistentvolumeclaim.name"
       operator    = "above"
