@@ -1,6 +1,6 @@
 # otel-collector
 
-**TL;DR:** The OpenTelemetry Collector, contrib 0.166.0, is the cluster's only telemetry pipeline (P11-01 #107, P11-04 #110). It runs in `platform` as two releases of chart `opentelemetry-collector` 0.184.1, both installed by Argo CD's `otel-collector` Application at wave 5. `otel-agent` is a DaemonSet that reads each node's kubelet. `otel-cluster` is one pod that reads the Kubernetes API, Postgres and Redis, and takes OTLP traces and metrics on 4317 and 4318. Both send OTLP over HTTPS to New Relic's EU endpoint, with the licence key from Key Vault. There are no logs and no New Relic agent. Every pod meets `restricted`. Collection runs every 60 s and drops IDs that change with every pod, to keep ingest small.
+**TL;DR:** The OpenTelemetry Collector, contrib 0.166.0, is the cluster's only telemetry pipeline (P11-01 #107, P11-04 #110). It runs in `platform` as two releases of chart `opentelemetry-collector` 0.184.1, both installed by Argo CD's `otel-collector` Application at wave 9, with the services. `otel-agent` is a DaemonSet that reads each node's kubelet. `otel-cluster` is one pod that reads the Kubernetes API, Postgres and Redis, and takes OTLP traces and metrics on 4317 and 4318. Both send OTLP over HTTPS to New Relic's EU endpoint, with the licence key from Key Vault. There are no logs and no New Relic agent. Every pod meets `restricted`. Collection runs every 60 s and drops IDs that change with every pod, to keep ingest small.
 
 The rulings O1 to O9 are on [#107](https://github.com/tahmidachoudhury/aks-v2-platform/issues/107). The stack choice is in [Observability](../../docs/architecture-decisions.md#observability).
 
@@ -128,7 +128,7 @@ The sizes come from the image: idle, with OTLP in and debug out, the contrib bin
 
 ## Before it merges
 
-Argo CD's root waits for every Application in a wave to be Healthy. If an ExternalSecret here can't find its Key Vault secret, it stays Degraded, and the root never reaches data or the services. `postgres-credentials` in `data` now also reads `postgres-monitor-password`, and without it Postgres doesn't start. So, in this order:
+The collector sits in the last wave, so if its own ExternalSecrets can't find their Key Vault secrets, only `otel-collector` goes Degraded. But `postgres-credentials` in `data` now also reads `postgres-monitor-password`, and without it Postgres doesn't start and the root never reaches the services. So, in this order:
 
 1. Merge and apply the persistent change that generates `postgres-monitor-password` (two approvals in the `infra` environment).
 2. Set `newrelic-license-key` ([keyvault](../../infra/modules/keyvault/README.md#the-new-relic-licence-key)).
@@ -140,7 +140,7 @@ Merge while the cluster is down if you can. The change to `app-role.sql` gives t
 
 ## Install each morning
 
-Argo CD's `otel-collector` Application installs both releases and the ExternalSecrets at wave 5, with Reloader and KEDA ([argocd](../../argocd/README.md#how-the-cluster-comes-up)). That is after the ClusterSecretStore (wave 3) and before `data` (6) and the services (9). The `postgresql` and `redis` receivers log connection errors until `data` is up a minute later, then recover on their own.
+Argo CD's `otel-collector` Application installs both releases and the ExternalSecrets at wave 9, with the services ([argocd](../../argocd/README.md#how-the-cluster-comes-up)). The root never waits on the last wave. So a missing licence key or a failed image pull leaves only this Application Degraded, and the platform still comes up. By then the ClusterSecretStore (wave 3), `data` (6) and the migrations (8) are Healthy, so the `postgresql` and `redis` receivers connect first time. The services start in the same wave, so their first OTLP exports may retry for a minute until `otel-cluster` is Ready.
 
 To upgrade, read the chart's [UPGRADING.md](https://github.com/open-telemetry/opentelemetry-helm-charts/blob/main/charts/opentelemetry-collector/UPGRADING.md) and the collector's release notes. Change `$otelVersion` in `argocd/apps/templates/platform.yaml`, and the image tag and digest in both values files. Then run the checks in [Validate](#validate).
 

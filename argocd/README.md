@@ -34,11 +34,11 @@ Chart versions are pinned in `platform.yaml` and nowhere else. Each chart's valu
 | 2 | external-secrets | chart 2.15.0 | Its CRDs and webhook come before any store or ExternalSecret |
 | 3 | external-secrets-store | `k8s/external-secrets/store` | The ClusterSecretStore every ExternalSecret reads |
 | 4 | traefik | chart 42.4.1 | The ingress class the issuers' HTTP-01 solver uses |
-| 5 | cert-manager, external-dns, reloader, keda, otel-collector | charts v1.21.3, 1.23.0, 2.2.20, 2.21.1, 0.184.1 (twice), plus `k8s/cert-manager` and `k8s/otel-collector` | cert-manager's ClusterIssuers sit one wave after its chart inside that Application. KEDA's CRDs come before the worker's ScaledObject. The OpenTelemetry Collector is up before the data and services it reads ([otel-collector](../k8s/otel-collector/README.md)) |
+| 5 | cert-manager, external-dns, reloader, keda | charts v1.21.3, 1.23.0, 2.2.20, 2.21.1, plus `k8s/cert-manager` | cert-manager's ClusterIssuers sit one wave after its chart inside that Application. KEDA's CRDs come before the worker's ScaledObject |
 | 6 | data | `k8s/data` | Postgres and Redis. Their ExternalSecrets need the store |
 | 7 | backup | `k8s/backup` | The snapshot CronJob, once Postgres exists |
 | 8 | migrations | `k8s/migrations` | The schema, before any service starts ([migrations](../k8s/migrations/README.md)) |
-| 9 | the nine services | `k8s/apps/<service>/overlays/dev` | Last. Each is its own Application, named after its folder |
+| 9 | the nine services, otel-collector | `k8s/apps/<service>/overlays/dev`, chart 0.184.1 (twice) plus `k8s/otel-collector` | Last. Each service is its own Application, named after its folder. The OpenTelemetry Collector shares the last wave. Nothing waits on it, so it can't hold back the platform ([otel-collector](../k8s/otel-collector/README.md)) |
 
 Argo CD 1.8 dropped health for Applications, so the root would apply every wave at once. `infra/argocd/argo-cd-values.yaml` restores it in `argocd-cm`, stricter than Argo CD's own. Argo CD's health for an Application skips hooks and missing resources, and a failing sync stays Running while it retries, so on its own it could pass `migrations` while the Job still runs. The check here passes a child only once its last sync has Succeeded, and then on the child's own health:
 
