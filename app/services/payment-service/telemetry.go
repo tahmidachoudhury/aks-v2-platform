@@ -14,6 +14,7 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
@@ -52,7 +53,7 @@ func setupTelemetry() (func(context.Context), error) {
 	if err != nil {
 		return nil, err
 	}
-	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(traces))
+	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(redactingExporter{traces}))
 	// One reader every 60s, the default (O9). RED needs only the request
 	// duration histograms, which carry the count, so the body size histograms
 	// are dropped to keep ingest small.
@@ -74,6 +75,42 @@ func setupTelemetry() (func(context.Context), error) {
 			log.Printf("telemetry flush error: %v", err)
 		}
 	}, nil
+}
+
+// otelhttp records these on its spans. Each can name a person: a path or
+// query can hold an email, such as /balance/{customer_id} or
+// ?recipient=, and the caller's address and user agent identify them. The
+// span name keeps the route.
+var redacted = map[attribute.Key]bool{
+	"url.full":            true,
+	"url.path":            true,
+	"url.query":           true,
+	"client.address":      true,
+	"user_agent.original": true,
+}
+
+// redactingExporter drops the redacted attributes from every span before
+// it leaves the service.
+type redactingExporter struct{ sdktrace.SpanExporter }
+
+func (e redactingExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	out := make([]sdktrace.ReadOnlySpan, len(spans))
+	for i, s := range spans {
+		out[i] = redactedSpan{s}
+	}
+	return e.SpanExporter.ExportSpans(ctx, out)
+}
+
+type redactedSpan struct{ sdktrace.ReadOnlySpan }
+
+func (s redactedSpan) Attributes() []attribute.KeyValue {
+	var kept []attribute.KeyValue
+	for _, kv := range s.ReadOnlySpan.Attributes() {
+		if !redacted[kv.Key] {
+			kept = append(kept, kv)
+		}
+	}
+	return kept
 }
 
 // instrument gives each request through h a server span and RED metrics,

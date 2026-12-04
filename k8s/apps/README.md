@@ -334,7 +334,7 @@ Each `config.env` sets three variables, which the OTel SDK reads itself:
 | `OTEL_SERVICE_NAME` | The service's folder name, such as `order-service` |
 | `OTEL_RESOURCE_ATTRIBUTES` | `service.namespace=order-fulfilment`, the `part-of` label's value |
 
-`allow-otel-collector` lets them out to the collector ([NetworkPolicies](#networkpolicies)). Argo CD installs the collector at wave 5 and the services at 9, so the collector is normally up first. If it isn't, the services still start and serve, and their exports retry.
+`allow-otel-collector` lets them out to the collector ([NetworkPolicies](#networkpolicies)). Argo CD installs the collector in wave 9 with the services, so a service can start before the collector is Ready. It still serves, and its exports retry until the collector is up.
 
 The setup lives in `app/services/<service>/telemetry.go`, the same file in all nine. The Service Bus part is in `messaging.go`, the same in order, payment, shipping and the worker. Each has a test file, copied the same way. One shared Go module would need every Dockerfile's build context widened from the service's folder to `app/services`. The `changes` job would then treat the module's folder as a tenth service. A copy builds with no change to the Dockerfiles, compose or CI's build. The cost is that a change must go into every copy, so `app.yml`'s `changes` job fails if any copy differs. To make a change, edit api-gateway's `telemetry.go` or order-service's `messaging.go`, with its test, then copy it:
 
@@ -793,7 +793,7 @@ Wait a minute for the batches and the 60-second metric export. Then run these in
 ```sql
 SELECT count(*) FROM Span WHERE trace.id = 'TRACE' FACET service.name, name SINCE 30 minutes ago
 SELECT count(*) FROM Span WHERE service.name = 'worker' AND parent.id IS NULL SINCE 30 minutes ago
-SELECT count(*) FROM Span WHERE service.namespace = 'order-fulfilment' AND (url.path LIKE '%/healthz' OR url.path = '/livez') SINCE 30 minutes ago
+SELECT count(*) FROM Span WHERE service.namespace = 'order-fulfilment' AND (name LIKE '%/healthz' OR name LIKE '%/livez') SINCE 30 minutes ago
 SELECT rate(count(http.server.request.duration), 1 minute) AS 'Requests a minute',
   percentage(count(http.server.request.duration), WHERE http.response.status_code >= 500) AS 'Errors %',
   percentile(http.server.request.duration, 95) AS 'p95 seconds'

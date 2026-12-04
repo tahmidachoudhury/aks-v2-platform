@@ -122,7 +122,7 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	health.Shutdown(shutdownCtx)
-	flushTelemetry(shutdownCtx)
+	flushTelemetry(context.Background())
 	log.Println("Scheduler stopped")
 }
 

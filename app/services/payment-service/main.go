@@ -110,7 +110,7 @@ func main() {
 		sbSender.Close(closeCtx)
 		sbClient.Close(closeCtx)
 	}
-	flushTelemetry(shutdownCtx)
+	flushTelemetry(context.Background())
 }
 
 func migrate() {

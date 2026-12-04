@@ -97,7 +97,7 @@ func main() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown error: %v", err)
 	}
-	flushTelemetry(shutdownCtx)
+	flushTelemetry(context.Background())
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {

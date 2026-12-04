@@ -206,6 +206,8 @@ func process(receiver *azservicebus.Receiver, queue string, client *http.Client,
 
 	if err := receiver.CompleteMessage(context.Background(), msg, nil); err != nil {
 		log.Printf("Failed to complete message %s: %v", msg.MessageID, err)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "complete failed")
 		return
 	}
 	log.Printf("Successfully processed: %s", event.Type)

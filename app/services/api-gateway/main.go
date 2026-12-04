@@ -135,7 +135,7 @@ func main() {
 	if redisClient != nil {
 		redisClient.Close()
 	}
-	flushTelemetry(shutdownCtx)
+	flushTelemetry(context.Background())
 }
 
 // newRoutes maps each /api prefix to the internal URL of its service.

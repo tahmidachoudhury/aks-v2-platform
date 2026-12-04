@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,6 +151,44 @@ func TestTracedTransport(t *testing.T) {
 	}
 	if n := len(spans.GetSpans()); n != 2 {
 		t.Errorf("got %d spans, want the parent and one client span", n)
+	}
+}
+
+// No exported span holds a path, query, client address or user agent, so
+// no email or IP in them reaches New Relic.
+func TestRedactingExporter(t *testing.T) {
+	spans := tracetest.NewInMemoryExporter()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(redactingExporter{spans})))
+	t.Cleanup(func() { otel.SetTracerProvider(tracenoop.NewTracerProvider()) })
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer backend.Close()
+	client := &http.Client{Transport: tracedTransport(http.DefaultTransport)}
+	h := instrument(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, backend.URL+r.URL.RequestURI(), nil)
+		if resp, err := client.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/balance/alice@example.com?recipient=alice@example.com", nil)
+	req.Header.Set("X-Forwarded-For", "203.0.113.7")
+	req.Header.Set("User-Agent", "alice-browser")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	got := spans.GetSpans()
+	if len(got) != 2 {
+		t.Fatalf("got %d spans, want a server and a client span", len(got))
+	}
+	for _, s := range got {
+		for _, kv := range s.Attributes {
+			v := kv.Value.Emit()
+			if redacted[kv.Key] || strings.Contains(v, "alice") || strings.Contains(v, "203.0.113.7") {
+				t.Errorf("%s span keeps %s = %s", s.SpanKind, kv.Key, v)
+			}
+		}
+		if len(s.Attributes) == 0 {
+			t.Errorf("%s span has no attributes left, want the method and status", s.SpanKind)
+		}
 	}
 }
 
