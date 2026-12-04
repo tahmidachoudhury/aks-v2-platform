@@ -40,7 +40,7 @@ The root's chart refuses to render without a vault URI shaped like `https://<nam
 
 ## Which namespaces can use it
 
-The store's `conditions` allow ExternalSecrets in `apps` and `data` only, the namespaces that hold workloads ([P4-07, #54](https://github.com/tahmidachoudhury/aks-v2-platform/issues/54)). The store refuses an ExternalSecret anywhere else. Add a new namespace to the `conditions` before it can read the vault.
+The store's `conditions` allow ExternalSecrets in `apps` and `data`, the namespaces that hold workloads ([P4-07, #54](https://github.com/tahmidachoudhury/aks-v2-platform/issues/54)), and in `platform` for the OpenTelemetry Collector ([P11-01, #107](https://github.com/tahmidachoudhury/aks-v2-platform/issues/107)). The store refuses an ExternalSecret anywhere else. Add a new namespace to the `conditions` before it can read the vault.
 
 ## Pod Security and scheduling
 
