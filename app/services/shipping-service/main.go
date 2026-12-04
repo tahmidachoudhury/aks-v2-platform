@@ -68,6 +68,11 @@ func main() {
 	waitForDB()
 	migrate()
 
+	flushTelemetry, err := setupTelemetry()
+	if err != nil {
+		log.Fatalf("Failed to set up telemetry: %v", err)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/healthz", handleHealth)
@@ -83,7 +88,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:         ":" + port,
-		Handler:      requireUser(mux),
+		Handler:      instrument(requireUser(mux)),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
@@ -116,6 +121,7 @@ func main() {
 		sbSender.Close(closeCtx)
 		sbClient.Close(closeCtx)
 	}
+	flushTelemetry(shutdownCtx)
 }
 
 func migrate() {
@@ -305,7 +311,7 @@ func createShipment(w http.ResponseWriter, r *http.Request) {
 		shipmentID, req.City,
 	)
 
-	publishEvent("shipment.created", map[string]interface{}{
+	publishEvent(r.Context(), "shipment.created", map[string]interface{}{
 		"shipment_id":     shipmentID,
 		"order_id":        req.OrderID,
 		"tracking_number": trackingNumber,
@@ -489,7 +495,7 @@ func handleCarrierWebhook(w http.ResponseWriter, r *http.Request) {
 		shipmentID, req.Status, req.Location, req.Description,
 	)
 
-	publishEvent("shipment."+req.Status, map[string]interface{}{
+	publishEvent(r.Context(), "shipment."+req.Status, map[string]interface{}{
 		"shipment_id":     shipmentID,
 		"order_id":        orderID,
 		"tracking_number": req.TrackingNumber,
@@ -593,7 +599,7 @@ func checkServiceBus() error {
 	return err
 }
 
-func publishEvent(eventType string, payload map[string]interface{}) {
+func publishEvent(ctx context.Context, eventType string, payload map[string]interface{}) {
 	// Only unit tests reach this: main exits without Service Bus settings
 	if sbSender == nil {
 		log.Printf("Event (no Service Bus): %s %v", eventType, payload)
@@ -608,13 +614,15 @@ func publishEvent(eventType string, payload map[string]interface{}) {
 	data, _ := json.Marshal(event)
 
 	contentType := "application/json"
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// The request's trace without its cancellation: the change this event
+	// reports is already committed, so it is sent even if the caller has gone.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	err := sbSender.SendMessage(ctx, &azservicebus.Message{
+	err := sendTraced(ctx, sbSender, sbQueue, &azservicebus.Message{
 		Body:        data,
 		Subject:     &eventType,
 		ContentType: &contentType,
-	}, nil)
+	})
 	if err != nil {
 		log.Printf("Failed to publish event %s: %v", eventType, err)
 		return

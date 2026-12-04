@@ -19,6 +19,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
 	"github.com/golang-jwt/jwt/v5"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const testSecret = "test-secret"
@@ -441,6 +442,10 @@ func TestMux(t *testing.T) {
 		{"healthz", http.MethodGet, "/healthz", http.StatusOK, ""},
 		{"login is public", http.MethodGet, "/auth/login", http.StatusMethodNotAllowed, ""},
 		{"api needs a token", http.MethodGet, "/api/orders/", http.StatusUnauthorized, ""},
+		// Each prefix is on the mux to name its route. The bare prefix must
+		// reach handleProxy, not redirect to the one with a slash.
+		{"bare prefix needs a token", http.MethodGet, "/api/orders", http.StatusUnauthorized, ""},
+		{"prefix needs a / boundary", http.MethodGet, "/api/ordersfoo", http.StatusUnauthorized, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -457,6 +462,53 @@ func TestMux(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A proxied request's span is named for its route, and the backend gets the
+// trace context, so its own span joins the trace. A backend health check
+// through the gateway is not traced at either end.
+func TestProxyTracing(t *testing.T) {
+	spans, _ := recordTelemetry(t)
+	headers := make(chan string, 2)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers <- r.Header.Get("traceparent")
+	}))
+	t.Cleanup(backend.Close)
+	routeAllTo(t, backend.URL)
+	mux, err := newMux(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := instrument(mux)
+
+	for _, path := range []string{"/api/orders/42", "/api/orders/healthz"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+validToken(t))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status %d, want 200", path, rec.Code)
+		}
+	}
+
+	if got := <-headers; got == "" {
+		t.Error("the backend got no traceparent for /api/orders/42")
+	}
+	if got := <-headers; got != "" {
+		t.Errorf("the backend got traceparent %q for a health check, want none", got)
+	}
+	got := spans.GetSpans()
+	if len(got) != 2 {
+		t.Fatalf("got %d spans, want a client and a server span", len(got))
+	}
+	// The client span ends first, inside the server span
+	client, server := got[0], got[1]
+	if server.Name != "GET /api/orders/" || server.SpanKind != trace.SpanKindServer {
+		t.Errorf("server span %q, kind %s, want GET /api/orders/", server.Name, server.SpanKind)
+	}
+	if client.SpanKind != trace.SpanKindClient || client.Parent.SpanID() != server.SpanContext.SpanID() {
+		t.Errorf("client span kind %s, parent %s, want client under %s", client.SpanKind, client.Parent.SpanID(), server.SpanContext.SpanID())
 	}
 }
 
