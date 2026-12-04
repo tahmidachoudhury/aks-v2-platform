@@ -46,6 +46,7 @@ data "azurerm_user_assigned_identity" "workload" {
     "external-dns",
     "external-secrets",
     "keda",
+    "otel-cluster",
   ])
 
   name                = "id-${each.key}"

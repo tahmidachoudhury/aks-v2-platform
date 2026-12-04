@@ -12,7 +12,7 @@ targetRevision: main
 # azure:
 #   acrLoginServer:          the registry host, for every service image
 #   keyVaultUri:             the ClusterSecretStore's vaultUrl
-#   subscriptionId:          ExternalDNS, for the DNS zone
+#   subscriptionId:          ExternalDNS, for the DNS zone, and the collector's azure_monitor
 #   dnsZoneName:             ExternalDNS's domain filter
 #   dnsZoneResourceGroup:    the zone's resource group
 #   serviceBusNamespace:     the namespace's FQDN, for SERVICEBUS_NAMESPACE

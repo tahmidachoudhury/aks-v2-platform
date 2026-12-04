@@ -1,0 +1,9 @@
+# Copy to terraform.tfvars and edit. terraform.tfvars is gitignored, so the
+# account ID and the address never reach Git.
+
+# Required. The personal New Relic account's ID: the number in the URL of
+# any page in one.newrelic.com, or Administration, Access management.
+account_id = 1234567
+
+# Required. Where alert notifications go.
+alert_email = "someone@example.com"

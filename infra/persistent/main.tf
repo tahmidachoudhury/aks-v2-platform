@@ -175,6 +175,7 @@ module "github_oidc" {
     "DNS Zone Contributor",                        # ExternalDNS, P3-18
     "Key Vault Secrets Officer",                   # keyvault module
     "Key Vault Secrets User",                      # External Secrets, P3-18
+    "Monitoring Reader",                           # otel-cluster, P11-02
     "Network Contributor",                         # aks module, node subnet
     "Reader",                                      # ExternalDNS, P3-18
   ]
@@ -207,6 +208,7 @@ module "workload_identity" {
     "external-dns",
     "external-secrets",
     "keda",
+    "otel-cluster",
   ]
 
   resource_group_name = azurerm_resource_group.persistent.name

@@ -224,6 +224,7 @@ locals {
     external-dns     = { namespace = "platform", service_account = "external-dns" }
     external-secrets = { namespace = "platform", service_account = "external-secrets" }
     keda             = { namespace = "platform", service_account = "keda-operator" }
+    otel-cluster     = { namespace = "platform", service_account = "otel-cluster" }
   }
 
   # The three publishers send and the worker receives, all on one queue.
@@ -267,5 +268,18 @@ resource "azurerm_role_assignment" "servicebus" {
   scope                = module.servicebus.queue_id
   role_definition_name = each.value
   principal_id         = data.azurerm_user_assigned_identity.workload[each.key].principal_id
+  principal_type       = "ServicePrincipal"
+}
+
+# The collector's azure_monitor receiver reads the namespace's metrics, such
+# as active and dead-lettered messages per queue, from the Azure Monitor API
+# (P11-02). Monitoring Reader on the namespace only: it reads metrics and
+# settings, never a message, and the namespace is the one resource the
+# identity can list. Not on the queue, since Service Bus publishes its queue
+# metrics on the namespace, split by EntityName.
+resource "azurerm_role_assignment" "servicebus_metrics" {
+  scope                = module.servicebus.id
+  role_definition_name = "Monitoring Reader"
+  principal_id         = data.azurerm_user_assigned_identity.workload["otel-cluster"].principal_id
   principal_type       = "ServicePrincipal"
 }

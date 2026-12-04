@@ -1,6 +1,6 @@
 # infra
 
-**TL;DR:** OpenTofu for the Azure side of the platform, split into four roots by lifecycle. Apply them in order: bootstrap, persistent, platform, argocd. Destroy platform and argocd every evening, and never destroy the other two. `make up` and `make down` run the daily part: platform, then argocd, which installs Argo CD and hands the cluster to it.
+**TL;DR:** OpenTofu for the Azure side of the platform, split into four roots by lifecycle, plus `newrelic` for the dashboard and alerts. Apply them in order: bootstrap, persistent, platform, argocd. Destroy platform and argocd every evening, and never destroy the other two. `make up` and `make down` run the daily part: platform, then argocd, which installs Argo CD and hands the cluster to it.
 
 ## Roots
 
@@ -12,6 +12,7 @@ Each root has its own folder and its own state, so you plan and apply each one s
 | [`persistent`](persistent/README.md) | `persistent.tfstate` | Never destroyed | DNS zone, Key Vault, ACR, and identities referenced from Git |
 | [`platform`](platform/README.md) | `platform.tfstate` | Destroyed every evening, applied every morning | Network, private DNS zones, AKS, Service Bus, private endpoints, Log Analytics, federated credentials, Service Bus role assignments |
 | [`argocd`](argocd/README.md) | `argocd.tfstate` | Destroyed and applied with platform | Argo CD and its root Application, the only in-cluster resources OpenTofu manages. Argo CD installs the rest from Git |
+| [`newrelic`](newrelic/README.md) | `newrelic.tfstate` | Applied by hand when it changes, never destroyed with the cluster | The New Relic dashboard, alert policy and email workflow (P11-02, P11-03), in the personal account |
 
 Each remote root names only its state blob in its `backend "azurerm"` block. The shared settings come from `infra/backend.hcl`. Generate it from the bootstrap outputs (see [`backend.hcl.example`](backend.hcl.example)):
 

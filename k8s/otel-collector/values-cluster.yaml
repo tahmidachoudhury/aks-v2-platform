@@ -3,14 +3,14 @@
 # released as otel-cluster into platform by the otel-collector Application in
 # argocd/apps, which pins the version and reads this file. One replica runs
 # what must run once in the cluster: k8s_cluster, the postgresql and redis
-# receivers, and the OTLP receiver the services send their traces and metrics
-# to (P11-05). Design: README.md.
+# receivers, azure_monitor for Service Bus, and the OTLP receiver the
+# services send their traces and metrics to (P11-05). Design: README.md.
 
 mode: deployment
 replicaCount: 1
 fullnameOverride: otel-cluster
 
-# Contrib, for the k8s_cluster, postgresql and redis receivers. Pinned by
+# Contrib, for the k8s_cluster, postgresql, redis and azure_monitor receivers. Pinned by
 # digest like Postgres and Redis. Move the tag, digest and chart together.
 image:
   repository: docker.io/otel/opentelemetry-collector-contrib
@@ -61,6 +61,14 @@ ports:
   zipkin:
     enabled: false
 
+# azure_monitor signs in to Azure as id-otel-cluster, through workload
+# identity. This label has the webhook mount the pod's federated token and
+# set AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE. Argo
+# CD puts the client ID on the ServiceAccount (argocd/apps, platform.yaml),
+# so it stays out of Git.
+podLabels:
+  azure.workload.identity/use: "true"
+
 # Reloader restarts the pod when ESO updates either Secret.
 annotations:
   secret.reloader.stakater.com/reload: newrelic-license-key,otel-collector-data
@@ -83,6 +91,15 @@ extraEnvs:
         key: redis-password
 
 config:
+  extensions:
+    # The workload identity token, for azure_monitor. The receiver's own
+    # credentials setting is deprecated in favour of this extension.
+    azure_auth:
+      workload_identity:
+        client_id: ${env:AZURE_CLIENT_ID}
+        tenant_id: ${env:AZURE_TENANT_ID}
+        federated_token_file: ${env:AZURE_FEDERATED_TOKEN_FILE}
+
   receivers:
     # The chart's defaults that this cluster doesn't use. null removes them.
     jaeger: null
@@ -116,6 +133,31 @@ config:
       endpoint: redis.data.svc.cluster.local:6379
       password: ${env:REDIS_PASSWORD}
       collection_interval: 60s
+      # Off by default. One series, for memory used against maxmemory.
+      metrics:
+        redis.maxmemory:
+          enabled: true
+    # Service Bus queue metrics from the Azure Monitor API, which the
+    # namespace firewall doesn't cover. id-otel-cluster holds Monitoring
+    # Reader on the namespace and nothing else, so the namespace is the one
+    # resource it can list. Argo CD sets subscription_ids from OpenTofu
+    # (platform.yaml), so the ID stays out of Git. Only what the dashboard
+    # and alerts read, each with one aggregation, split by queue
+    # (EntityName). Azure publishes these a minute or two late.
+    azure_monitor:
+      resource_groups: [rg-aks-v2-platform]
+      services: [Microsoft.ServiceBus/namespaces]
+      auth:
+        authenticator: azure_auth
+      collection_interval: 60s
+      metrics:
+        "Microsoft.ServiceBus/namespaces":
+          ActiveMessages: [Average]
+          DeadletteredMessages: [Average]
+          IncomingMessages: [Total]
+          OutgoingMessages: [Total]
+          ServerErrors: [Total]
+          ThrottledRequests: [Total]
 
   processors:
     # Each check reads the container's memory use. Above 80% of the limit
@@ -176,11 +218,13 @@ config:
         api-key: ${env:NEW_RELIC_LICENSE_KEY}
 
   service:
+    # health_check is the chart's, for the probes.
+    extensions: [health_check, azure_auth]
     pipelines:
       # No logs (O5).
       logs: null
       metrics:
-        receivers: [otlp, k8s_cluster, postgresql, redis]
+        receivers: [otlp, k8s_cluster, postgresql, redis, azure_monitor]
         processors: [memory_limiter, k8s_attributes, resource, batch]
         exporters: [otlp_http/newrelic]
       traces:

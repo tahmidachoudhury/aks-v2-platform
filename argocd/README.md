@@ -62,9 +62,10 @@ The repo is public, so nothing deployment-specific is committed ([Client IDs](..
 | `acrLoginServer` | `azurerm_container_registry` | Every service image | `kustomize.images`: `ACR_LOGIN_SERVER/<service>=<registry>/<service>:*`. The `:*` keeps the tag the overlay pins |
 | `keyVaultUri` | `azurerm_key_vault` | The ClusterSecretStore's `vaultUrl` | `kustomize.patches` |
 | `subscriptionId`, `dnsZoneName`, `dnsZoneResourceGroup` | The root's variable, `azurerm_dns_zone` | ExternalDNS's flags and domain filter | Helm `valuesObject` |
+| `subscriptionId` | The root's variable | `subscription_ids` of `otel-cluster`'s `azure_monitor` receiver | Helm `valuesObject` |
 | `serviceBusNamespace`, `serviceBusQueue` | `azurerm_servicebus_namespace`, `azurerm_servicebus_queue` | `SERVICEBUS_NAMESPACE` and `SERVICEBUS_QUEUE` on order, payment, shipping and worker | `kustomize.patches` |
 | `serviceBusNamespaceName`, `serviceBusQueue` | The same | The worker's ScaledObject trigger | A JSON patch, with a `test` step that fails if the trigger moves |
-| `clientIds` | `azurerm_user_assigned_identity`, one per identity | The four services' ServiceAccounts, and ExternalDNS, ESO and KEDA | `kustomize.patches` for ours, Helm `valuesObject` for the charts |
+| `clientIds` | `azurerm_user_assigned_identity`, one per identity | The four services' ServiceAccounts, and ExternalDNS, ESO, KEDA and `otel-cluster` | `kustomize.patches` for ours, Helm `valuesObject` for the charts |
 
 The values live in the root Application in the cluster and in the argocd state, never in Git. The bases keep their `*_FROM_ARGOCD` placeholders. An overlay applied by hand with `kubectl apply -k` gets placeholders, not real values.
 

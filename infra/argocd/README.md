@@ -46,8 +46,8 @@ The root Application gets these as Helm values under `azure`. Each is read by na
 | Key Vault URI | `azurerm_key_vault` | `key_vault_name` |
 | DNS zone and its resource group | `azurerm_dns_zone` | `dns_zone_name`, `persistent_resource_group_name` |
 | Service Bus namespace, FQDN and queue | `azurerm_servicebus_namespace`, `azurerm_servicebus_queue` | `servicebus_namespace_name`, `servicebus_queue_name` |
-| Client ID of each workload identity | `azurerm_user_assigned_identity`, one per `id-<name>` | The seven names in `main.tf`, as in persistent |
-| Subscription ID, for ExternalDNS | None | `subscription_id` |
+| Client ID of each workload identity | `azurerm_user_assigned_identity`, one per `id-<name>` | The eight names in `main.tf`, as in persistent |
+| Subscription ID, for ExternalDNS and the collector's `azure_monitor` receiver | None | `subscription_id` |
 
 A plan fails straight away if a name has drifted from the other roots. `subscription_id` is the platform root's: platform reads the persistent resources in that subscription, and so does this root. [argocd/README.md](../../argocd/README.md#values-that-stay-out-of-git) shows where each value ends up.
 
