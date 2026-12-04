@@ -7,6 +7,9 @@
 #   make down    evening: argocd destroy, then platform destroy
 #   make help    every target
 #
+# The newrelic root (the dashboard and alerts) is in neither up nor down: its
+# objects outlive the cluster. make newrelic applies it.
+#
 # Works with the GNU Make 3.81 macOS ships: multi-line recipes are joined
 # with backslashes, since 3.81 has no .ONESHELL, and recipes that read
 # values start with set -euo pipefail, since 3.81 ignores .SHELLFLAGS.
@@ -38,14 +41,14 @@ TARGET_IP ?=
 SERVICES := api-gateway order-service inventory-service payment-service notification-service \
 	shipping-service dashboard-api worker scheduler
 
-.PHONY: help init plan persistent platform argocd kubeconfig up down \
+.PHONY: help init plan persistent platform argocd newrelic kubeconfig up down \
 	restore-drill images pin-images loadtest
 
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
 
-init: ## tofu init the persistent, platform and argocd roots
-	for root in persistent platform argocd; do \
+init: ## tofu init the persistent, platform, argocd and newrelic roots
+	for root in persistent platform argocd newrelic; do \
 	  tofu -chdir=infra/$$root init -input=false -backend-config=../backend.hcl; \
 	done
 
@@ -63,6 +66,12 @@ platform: ## Apply platform: network, AKS, Service Bus, endpoints
 
 argocd: ## Apply argocd: Argo CD and the root Application, which installs the rest
 	tofu -chdir=infra/argocd apply
+
+# The provider reads the User API key from NEW_RELIC_API_KEY. Set it for the
+# one command, as infra/newrelic/README.md shows, never in a file here.
+newrelic: ## Apply newrelic: the New Relic dashboard and alerts. Needs NEW_RELIC_API_KEY
+	@[ -n "$${NEW_RELIC_API_KEY:-}" ] || { echo "Set NEW_RELIC_API_KEY first: see infra/newrelic/README.md." >&2; exit 1; }
+	tofu -chdir=infra/newrelic apply
 
 kubeconfig: ## Fetch an Entra ID kubeconfig for the cluster
 	eval "$$(tofu -chdir=infra/platform output -raw kubeconfig_command)"

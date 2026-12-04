@@ -4,10 +4,12 @@
 # tofu fmt, tofu validate and tflint. A pull request plans persistent and
 # platform as id-gh-infra-plan with -lock=false and -refresh=false, and posts
 # addresses, actions and counts as a comment (D1, D2). Argocd needs a live
-# cluster to plan, so it gets validate only. A push to main applies persistent
-# only, through two approvals in the infra environment: a refreshed plan
-# first, then an apply that refuses to run unless its actions match that plan
-# (D3). Platform has no CI apply: see infra/modules/github-oidc/README.md.
+# cluster to plan, so it gets validate only. So does newrelic, which is
+# planned and applied locally with a personal New Relic key (O7). A push to
+# main applies persistent only, through two approvals in the infra
+# environment: a refreshed plan first, then an apply that refuses to run
+# unless its actions match that plan (D3). Platform has no CI apply: see
+# infra/modules/github-oidc/README.md.
 #
 # Actions logs are public on this repo. Every value comes from a repository
 # secret, one per value (D9), so the log masks it, and each entry of the JSON
@@ -171,9 +173,12 @@ jobs:
           tofu fmt -check -diff -recursive "infra/$ROOT" $modules
 
       # No backend, so validate needs no Azure access. It runs even when fmt
-      # failed.
+      # failed. The newrelic provider refuses to validate without an API key,
+      # though validate never calls New Relic, so it gets a stand-in.
       - name: tofu validate
         if: ${{ !cancelled() }}
+        env:
+          NEW_RELIC_API_KEY: validate-only
         run: |
           tofu -chdir="infra/$ROOT" init -backend=false -input=false
           tofu -chdir="infra/$ROOT" validate
