@@ -18,6 +18,7 @@ import (
 	"time"
 
 	_ "github.com/lib/pq"
+	"go.opentelemetry.io/otel"
 )
 
 var (
@@ -56,10 +57,19 @@ func main() {
 	db.SetConnMaxLifetime(5 * time.Minute)
 	waitForDB()
 
+	flushTelemetry, err := setupTelemetry()
+	if err != nil {
+		log.Fatalf("Failed to set up telemetry: %v", err)
+	}
+	// Traced only now: otelhttp takes the providers when it builds the
+	// transport, so it must come after setupTelemetry.
+	httpClient.Transport = tracedTransport(http.DefaultTransport)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Health check
+	// Health check. It serves nothing else, so it is not instrumented: health
+	// checks get no spans or metrics.
 	mux := http.NewServeMux()
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +125,7 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	health.Shutdown(shutdownCtx)
+	flushTelemetry(context.Background())
 	log.Println("Scheduler stopped")
 }
 
@@ -148,9 +159,13 @@ func runEvery(ctx context.Context, interval time.Duration, name string, fn func(
 	log.Printf("Scheduled job '%s' every %s", name, interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	// Each run is one trace, named for the job, so its calls to other
+	// services show under it
 	run := func() {
 		running.Store(name, true)
 		defer running.Delete(name)
+		ctx, span := otel.Tracer(tracerName).Start(ctx, name)
+		defer span.End()
 		fn(ctx)
 	}
 

@@ -39,6 +39,11 @@ var (
 
 	// Set on SIGTERM so /healthz fails and the pod leaves the Service endpoints
 	shuttingDown atomic.Bool
+
+	// Every proxied request goes through this, so the service behind it joins
+	// the request's trace. newMux builds it, after the telemetry providers
+	// are set: otelhttp takes them when it builds the transport.
+	upstream http.RoundTripper
 )
 
 func main() {
@@ -82,6 +87,11 @@ func main() {
 		}
 	}
 
+	flushTelemetry, err := setupTelemetry()
+	if err != nil {
+		log.Fatalf("Failed to set up telemetry: %v", err)
+	}
+
 	mux, err := newMux(dashboardURL)
 	if err != nil {
 		log.Fatalf("invalid DASHBOARD_SERVICE_URL: %v", err)
@@ -95,7 +105,7 @@ func main() {
 	log.Printf("API Gateway starting, drain delay %s", drainDelay)
 	server := &http.Server{
 		Addr:         ":" + port,
-		Handler:      mux,
+		Handler:      dropBaggage(instrument(mux)),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
@@ -126,6 +136,7 @@ func main() {
 	if redisClient != nil {
 		redisClient.Close()
 	}
+	flushTelemetry(context.Background())
 }
 
 // newRoutes maps each /api prefix to the internal URL of its service.
@@ -142,12 +153,31 @@ func newRoutes(dashboardURL string) map[string]string {
 	}
 }
 
+// dropBaggage removes a caller's baggage header before the request is traced
+// or proxied. The gateway is public, and nothing here reads baggage, so a
+// caller can't push data through every service and into the queue. It still
+// accepts traceparent, which lets one test put a whole order in one trace.
+func dropBaggage(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("Baggage")
+		next.ServeHTTP(w, r)
+	})
+}
+
 func newMux(dashboardURL string) (*http.ServeMux, error) {
+	upstream = tracedTransport(http.DefaultTransport)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/healthz", handleHealth)
 	mux.HandleFunc("/auth/login", handleLogin)
 	mux.HandleFunc("/auth/register", handleRegister)
+	// handleProxy matches the routes itself. Registering each prefix as well
+	// only names the route in the request's span and metrics, such as
+	// "GET /api/orders/", where "/" alone would name every one the same.
+	for prefix := range routes {
+		mux.HandleFunc(prefix, handleProxy)
+		mux.HandleFunc(prefix+"/", handleProxy)
+	}
 
 	// The dashboard UI page, served by dashboard-api, without a JWT. This puts
 	// it on the same origin as /auth and /api, where it sends its calls. The
@@ -156,7 +186,9 @@ func newMux(dashboardURL string) (*http.ServeMux, error) {
 	if err != nil {
 		return nil, err
 	}
-	mux.Handle("GET /{$}", httputil.NewSingleHostReverseProxy(dashboard))
+	page := httputil.NewSingleHostReverseProxy(dashboard)
+	page.Transport = upstream
+	mux.Handle("GET /{$}", page)
 	mux.HandleFunc("/", handleProxy)
 	return mux, nil
 }
@@ -331,6 +363,7 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 
 			proxy := httputil.NewSingleHostReverseProxy(target)
+			proxy.Transport = upstream
 			proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 				log.Printf("Proxy error: %v", err)
 				httpError(w, "service unavailable", http.StatusBadGateway)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/messaging/azservicebus"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // Event represents a message from Service Bus
@@ -35,6 +36,11 @@ func main() {
 		"order":        requireEnv("ORDER_SERVICE_URL"),
 	}
 
+	flushTelemetry, err := setupTelemetry()
+	if err != nil {
+		log.Fatalf("Failed to set up telemetry: %v", err)
+	}
+
 	sbClient, err := newServiceBusClient()
 	if err != nil {
 		log.Fatalf("Failed to create Service Bus client: %v", err)
@@ -54,7 +60,8 @@ func main() {
 	sbUp.Store(checkServiceBus(sbClient, queue) == nil)
 	go watchServiceBus(time.Tick(5*time.Second), sbClient, queue)
 
-	// Health check endpoint
+	// Health check endpoint. It serves nothing else, so it is not
+	// instrumented: health checks get no spans or metrics.
 	go func() {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -74,12 +81,13 @@ func main() {
 	}()
 
 	log.Printf("Worker started, receiving events from Service Bus queue %s...", queue)
-	pollAndProcess(ctx, receiver, services)
+	pollAndProcess(ctx, receiver, queue, services)
 
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer closeCancel()
 	receiver.Close(closeCtx)
 	sbClient.Close(closeCtx)
+	flushTelemetry(context.Background())
 }
 
 func newServiceBusClient() (*azservicebus.Client, error) {
@@ -142,8 +150,8 @@ func checkServiceBus(sbClient *azservicebus.Client, queue string) error {
 	return err
 }
 
-func pollAndProcess(ctx context.Context, receiver *azservicebus.Receiver, services map[string]string) {
-	client := &http.Client{Timeout: 10 * time.Second}
+func pollAndProcess(ctx context.Context, receiver *azservicebus.Receiver, queue string, services map[string]string) {
+	client := &http.Client{Timeout: 10 * time.Second, Transport: tracedTransport(http.DefaultTransport)}
 
 	for {
 		messages, err := receiver.ReceiveMessages(ctx, 10, nil)
@@ -165,29 +173,44 @@ func pollAndProcess(ctx context.Context, receiver *azservicebus.Receiver, servic
 		}
 
 		for _, msg := range messages {
-			var event Event
-			if err := json.Unmarshal(msg.Body, &event); err != nil {
-				log.Printf("Failed to parse event: %v", err)
-				abandon(receiver, msg)
-				continue
-			}
-
-			log.Printf("Processing event: %s", event.Type)
-
-			if err := handleEvent(client, services, event); err != nil {
-				log.Printf("Failed to handle event %s: %v", event.Type, err)
-				// Abandon so Service Bus redelivers, then dead-letters after max delivery count
-				abandon(receiver, msg)
-				continue
-			}
-
-			if err := receiver.CompleteMessage(context.Background(), msg, nil); err != nil {
-				log.Printf("Failed to complete message %s: %v", msg.MessageID, err)
-				continue
-			}
-			log.Printf("Successfully processed: %s", event.Type)
+			process(receiver, queue, client, services, msg)
 		}
 	}
+}
+
+// process handles one message inside a consumer span that continues the
+// sender's trace. It starts from context.Background(), not the receive
+// loop's, so a message is handled to the end during shutdown, as before.
+func process(receiver *azservicebus.Receiver, queue string, client *http.Client, services map[string]string, msg *azservicebus.ReceivedMessage) {
+	ctx, span := startProcessSpan(context.Background(), queue, msg)
+	defer span.End()
+
+	var event Event
+	if err := json.Unmarshal(msg.Body, &event); err != nil {
+		log.Printf("Failed to parse event: %v", err)
+		span.SetStatus(codes.Error, "unparsable event")
+		abandon(receiver, msg)
+		return
+	}
+
+	log.Printf("Processing event: %s", event.Type)
+
+	if err := handleEvent(ctx, client, services, event); err != nil {
+		log.Printf("Failed to handle event %s: %v", event.Type, err)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "handler failed")
+		// Abandon so Service Bus redelivers, then dead-letters after max delivery count
+		abandon(receiver, msg)
+		return
+	}
+
+	if err := receiver.CompleteMessage(context.Background(), msg, nil); err != nil {
+		log.Printf("Failed to complete message %s: %v", msg.MessageID, err)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "complete failed")
+		return
+	}
+	log.Printf("Successfully processed: %s", event.Type)
 }
 
 func abandon(receiver *azservicebus.Receiver, msg *azservicebus.ReceivedMessage) {
@@ -198,7 +221,9 @@ func abandon(receiver *azservicebus.Receiver, msg *azservicebus.ReceivedMessage)
 	log.Printf("Abandoned message %s (delivery %d)", msg.MessageID, msg.DeliveryCount)
 }
 
-func handleEvent(client *http.Client, services map[string]string, event Event) error {
+// handleEvent is called with the message's span in ctx. A call to a service
+// made with it joins the trace.
+func handleEvent(ctx context.Context, client *http.Client, services map[string]string, event Event) error {
 	switch event.Type {
 
 	case "order.created":
@@ -271,6 +296,7 @@ func handleEvent(client *http.Client, services map[string]string, event Event) e
 		log.Printf("  -> Unknown event type: %s (skipping)", event.Type)
 	}
 
+	_ = ctx
 	_ = client
 	_ = services
 	return nil

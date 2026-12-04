@@ -72,13 +72,37 @@ The seven HTTP services (api-gateway, order, inventory, payment, notification, s
 1. `/healthz` returns 503 `shutting down`, so a readiness probe removes the pod from the Service endpoints. `/livez` stays 200.
 2. The service keeps serving for `SHUTDOWN_DRAIN_DELAY`, a Go duration, default `5s`. This covers the time kube-proxy and the ingress take to stop sending traffic.
 3. `server.Shutdown` stops accepting connections and waits up to 30 seconds for in-flight requests.
-4. The service closes its Service Bus sender and client, Redis client and database pool, then exits.
+4. The service closes its Service Bus sender and client and its Redis client. It flushes its traces and metrics for up to 5 seconds, then closes its database pool and exits.
 
 Steps 2 and 3 can take 35 seconds together, so set `terminationGracePeriodSeconds` on the Deployments above that, such as 40. Kubernetes defaults to 30.
 
-The worker finishes its current batch and abandons any messages received after SIGTERM, so Service Bus redelivers them. It then closes its receiver and client.
+The worker finishes its current batch and abandons any messages received after SIGTERM, so Service Bus redelivers them. It then closes its receiver and client, and flushes its traces and metrics for up to 5 seconds.
 
-The scheduler starts no new job runs. It waits up to `SHUTDOWN_TIMEOUT`, a Go duration, default `20s`, for a running job to finish. Every job runs its queries and service calls with the shutdown context, so a query or call in flight is aborted and the job stops before its next step. `abandoned_carts` and `expire_reservations` leave their remaining orders and reservations for the next run. If a job still outlasts the timeout, the scheduler logs the jobs it is abandoning. The scheduler then stops its health server and closes the database pool, inside the default 30-second grace period.
+The scheduler starts no new job runs. It waits up to `SHUTDOWN_TIMEOUT`, a Go duration, default `20s`, for a running job to finish. Every job runs its queries and service calls with the shutdown context, so a query or call in flight is aborted and the job stops before its next step. `abandoned_carts` and `expire_reservations` leave their remaining orders and reservations for the next run. If a job still outlasts the timeout, the scheduler logs the jobs it is abandoning. The scheduler then stops its health server, flushes its traces and metrics, and closes the database pool. The health server and the flush get up to 5 seconds each.
+
+## Tracing and metrics
+
+Every service runs the OpenTelemetry Go SDK, set up by `telemetry.go` (P11-05, [#111](https://github.com/tahmidachoudhury/aks-v2-platform/issues/111)). The file is the same in all nine. The four Service Bus services also share `messaging.go`. There is no New Relic agent: the services send OTLP to the collector, which forwards it ([otel-collector](../k8s/otel-collector/README.md)).
+
+| Variable | Notes |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The collector's OTLP/HTTP address. Unset means nothing is exported, as in compose and the tests. Trace context still passes through |
+| `OTEL_SERVICE_NAME` | The service's name in New Relic, such as `order-service` |
+| `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, `key=value` pairs |
+
+The SDK reads any other standard `OTEL_*` variable itself. The sampler is parent-based and always on. Spans go out in batches, and metrics every 60 seconds. Exports run in the background. While the collector is down they retry, then drop the batch and log one line. No request waits on them, and the service starts and serves without the collector.
+
+What each service records:
+
+- **HTTP in.** The seven HTTP services wrap their handler with `otelhttp`. Each request gets a server span and RED metrics, named for the ServeMux pattern it matched, such as `GET /charge`, never the raw path. `/livez` and any path ending in `/healthz` get neither. The worker's and the scheduler's health servers serve nothing else, so they aren't instrumented.
+- **HTTP out.** The gateway's proxies and the scheduler's client use `otelhttp`'s transport. Each call gets a client span and sends `traceparent`, so the service it calls joins the trace. Health checks through the gateway send none. The worker's client has the transport too, but its handlers call no service yet.
+- **The gateway's routes.** `handleProxy` does its own prefix matching. Each prefix is also on the mux, with and without the trailing `/`, only so that spans and metrics say `GET /api/orders/` rather than `GET /`.
+- **Service Bus.** order, payment and shipping send each event in a producer span, `send order-events`, and put its context in the message's application properties as `traceparent`, `tracestate` and `baggage`. The worker starts a consumer span, `process order-events`, for each message, with that context as its parent. The trace runs from the request that sent the event into the worker. Both carry the queue's name and the operation. The worker's also carries the message ID and delivery count. Neither carries the body.
+- **The scheduler.** Each job run is one span, named for the job, such as `expire_reservations`. Its calls to order-service and inventory-service sit under it.
+
+The metrics are `http.server.request.duration` and `http.client.request.duration`. Their attributes are the method, status code, route (server side), scheme, protocol and server address, so no user, order or raw path ever becomes a metric series (O9). The server duration also drops `server.address` and `server.port`, which come from the caller's Host header at the public gateway. The request and response body size histograms are dropped to keep ingest small. Before export, every span loses `url.full`, `url.path`, `url.query`, `client.address` and `user_agent.original`, which `otelhttp` records by default. A path or query can hold an email, as in `/balance/{customer_id}` or `?recipient=`, and the address and user agent identify the caller. The span name keeps the route. Error text goes too, since a `*url.Error` holds the whole URL. Each exception event loses its message and stack trace. The status keeps its code but not its description.
+
+The gateway accepts a `traceparent` from its caller and continues that trace, so one test can put an order, its payment and its shipment in a single trace. A caller can also send a `traceparent` that isn't sampled, and its requests aren't traced. The gateway drops a caller's `baggage` header before anything reads it, so caller data can't ride through every service and into the queue.
 
 ## Services
 

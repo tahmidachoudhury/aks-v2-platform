@@ -7,7 +7,8 @@ authenticate to Azure with OIDC federated to Entra ID, never stored secrets.
 `app.yml` finds which `app/services` folders a pull request or a push to main changed. Each one
 gets gofmt, go vet and go test, a docker build tagged with the last commit that touched the folder,
 and a Trivy scan. The full report goes to code scanning under `trivy-<service>`. A fixable HIGH or
-CRITICAL finding fails the build.
+CRITICAL finding fails the build. The `changes` job fails if any copy of the shared OTel
+files differs ([Tracing and metrics](../../k8s/apps/README.md#tracing-and-metrics)).
 
 On main, once a service's build passes, the `push` job pushes its scanned image to ACR as
 `<service>:<tag>`, the name the dev overlays pin. This covers a push to main and a manual run on

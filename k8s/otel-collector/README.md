@@ -68,7 +68,9 @@ Removed from the chart's defaults: the Jaeger, Zipkin and Prometheus receivers, 
 - `k8s_cluster` drops `k8s.replicaset.desired` and `k8s.replicaset.available`. Each Deployment keeps three old ReplicaSets, and `k8s.deployment.*` already reports desired and available pods.
 - No UIDs, container IDs or start times. Pod names stay, since they name the pod in New Relic.
 
-This is an estimate, not a measurement: about 1,800 data points a minute for six nodes and about 70 pods. At roughly 0.5 KB each, that is about 50 MB an hour, or about 11 GB a month at 10 hours a day on 22 days. That is well inside the 100 GB free tier, before the services' traces in P11-05. Check it on New Relic's usage page after the live window.
+This is an estimate, not a measurement: about 1,800 data points a minute for six nodes and about 70 pods. At roughly 0.5 KB each, that is about 50 MB an hour, or about 11 GB a month at 10 hours a day on 22 days. That is well inside the 100 GB free tier. Check it on New Relic's usage page after the live window.
+
+The services add their own traces and metrics (P11-05, [Tracing and metrics](../../docs/service-catalogue.md#tracing-and-metrics)). Health checks make none. A request through the gateway makes three spans, and each event two more. The dashboard UI refreshes every 10 s while open, at about 20 spans each time. One open tab is about 7,000 spans an hour. Each service reports only request duration histograms, one series per route, method and status, every 60 s. At about 1 KB a span or histogram point, that is about 10 MB an hour with the dashboard open, or about 2 GB a month on the same hours. This is an estimate too.
 
 ## Secrets
 
@@ -177,7 +179,7 @@ done
 
 Expect `sent_metric_points` above 0 and `send_failed_metric_points` at 0 or absent, for every pod.
 
-P11-04 (#110): spans reach New Relic, and the services' NetworkPolicy lets them through. P11-05 adds the SDK to the services, so send test spans from a pod in `apps` with the services' `part-of` label:
+P11-04 (#110): spans reach New Relic, and the services' NetworkPolicy lets them through. Send test spans from a pod in `apps` with the services' `part-of` label. The services' own traces and metrics (P11-05) are proved in [apps](../apps/README.md#proving-it):
 
 ```bash
 IMG=ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.166.0

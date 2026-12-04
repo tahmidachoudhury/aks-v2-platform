@@ -518,5 +518,5 @@ func unreachableServiceBus(t *testing.T) {
 func TestPublishEventWithoutServiceBus(t *testing.T) {
 	// With no sender configured, publishing only logs and must not panic
 	sbSender = nil
-	publishEvent("order.created", map[string]interface{}{"order_id": 1})
+	publishEvent(context.Background(), "order.created", map[string]interface{}{"order_id": 1})
 }

@@ -178,7 +178,7 @@ func TestHandleEvent(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := handleEvent(client, services, tt.event); err != nil {
+			if err := handleEvent(context.Background(), client, services, tt.event); err != nil {
 				t.Errorf("handleEvent(%s) = %v, want nil", tt.event.Type, err)
 			}
 		})

@@ -1,8 +1,9 @@
 # Checks, builds and scans each Go service that changed (P8-02, P8-03). The
 # changes job diffs the commit range and lists the app/services folders it
-# touches. Each one gets gofmt, go vet and go test, then a docker build, and a
-# Trivy scan that fails on fixable HIGH or CRITICAL findings (D7). A change to
-# this file, or a manual run, builds every service. The workflow runs on every
+# touches, and checks the copies of the shared OTel files match. Each service
+# gets gofmt, go vet and go test, then a docker build, and a Trivy scan that
+# fails on fixable HIGH or CRITICAL findings (D7). A change to this file, or a
+# manual run, builds every service. The workflow runs on every
 # pull request with no paths filter (D6), so app-gate reports on each one and
 # the ruleset can require it. On main, the push job then pushes each image to
 # ACR and locks its tag (P8-04), and the bump job opens a pull request that pins
@@ -47,6 +48,21 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      # Every service has the same telemetry.go, and the four Service Bus
+      # services the same messaging.go, each with its test. A build sees only
+      # its own folder, so this job, which always runs, checks the copies match.
+      - name: Check the shared OTel files match
+        run: |
+          set -euo pipefail
+          for name in telemetry.go telemetry_test.go messaging.go messaging_test.go; do
+            copies=(app/services/*/"$name")
+            for copy in "${copies[@]}"; do
+              cmp -s "${copies[0]}" "$copy" \
+                || { echo "::error::$copy differs from ${copies[0]}. Make the same change in every copy."; exit 1; }
+            done
+            echo "$name: ${#copies[@]} copies match"
+          done
 
       # A pull request diffs its head against the merge base with its base
       # branch. A push diffs before..after. When before is all zeros or no
