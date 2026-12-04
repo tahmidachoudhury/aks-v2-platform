@@ -322,6 +322,28 @@ The other side of each pair is in the same place: Postgres and Redis allow their
 
 Kubelet probes come from the node, not a pod. Cilium lets a node reach its own pods by default (`allow-localhost`), so default deny leaves the probes working. The live checks below confirm it, since every pod would go unready if it didn't.
 
+## Tracing and metrics
+
+Each service sends its traces and RED metrics over OTLP/HTTP to the collector, `otel-cluster` in `platform`, on 4318 (P11-05, [#111](https://github.com/tahmidachoudhury/aks-v2-platform/issues/111)). The collector sends them on to New Relic ([otel-collector](../otel-collector/README.md)). What each service records, and how the trace crosses Service Bus, is in the [service catalogue](../../docs/service-catalogue.md#tracing-and-metrics).
+
+Each `config.env` sets three variables, which the OTel SDK reads itself:
+
+| Variable | Value |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://otel-cluster.platform.svc.cluster.local:4318` |
+| `OTEL_SERVICE_NAME` | The service's folder name, such as `order-service` |
+| `OTEL_RESOURCE_ATTRIBUTES` | `service.namespace=order-fulfilment`, the `part-of` label's value |
+
+`allow-otel-collector` lets them out to the collector ([NetworkPolicies](#networkpolicies)). Argo CD installs the collector at wave 5 and the services at 9, so the collector is normally up first. If it isn't, the services still start and serve, and their exports retry.
+
+The setup lives in `app/services/<service>/telemetry.go`, the same file in all nine. The Service Bus part is in `messaging.go`, the same in order, payment, shipping and the worker. Each has a test file, copied the same way. One shared Go module would need every Dockerfile's build context widened from the service's folder to `app/services`. The `changes` job would then treat the module's folder as a tenth service. A copy builds with no change to the Dockerfiles, compose or CI's build. The cost is that a change must go into every copy, so `app.yml`'s `changes` job fails if any copy differs. To make a change, edit api-gateway's `telemetry.go` or order-service's `messaging.go`, with its test, then copy it:
+
+```bash
+cd app/services
+for svc in */; do [ "$svc" = api-gateway/ ] || cp api-gateway/telemetry.go api-gateway/telemetry_test.go "$svc"; done
+for svc in payment-service shipping-service worker; do cp order-service/messaging.go order-service/messaging_test.go "$svc/"; done
+```
+
 ## Quotas
 
 ### apps
@@ -736,6 +758,51 @@ echo '{"email":"p9@example.com","password":"x"}' | role
 ```
 
 Expect `invalid credentials`, then `admin`, then `customer`. Then open `https://$HOST/`: the dashboard shows a login form, says `Wrong password` for a wrong one, and loads its data with the password from the vault.
+
+**P11-05 (#111): one order traced across api-gateway, order, payment, shipping and the worker, and RED metrics for each service.**
+
+The collector must be exporting first ([otel-collector](../otel-collector/README.md#proving-it)). This repeats the P6-05 flow above with one `traceparent` on all three calls, so the order, its payment and its shipment share one trace. The order goes through the gateway. Payment and shipping go direct, with the headers an internal caller sends, so this needs no admin password:
+
+```bash
+CTX=aks-v2-platform
+HOST=azure.order-fulfilment.tahmidchoudhury.uk
+TRACE=$(openssl rand -hex 16)
+TP="00-$TRACE-$(openssl rand -hex 8)-01"
+TOKEN=$(curl -s -X POST "https://$HOST/auth/login" \
+  -H 'Content-Type: application/json' -d '{"email":"p11@example.com","password":"x"}' | jq -r .token)
+ORDER=$(curl -s -X POST "https://$HOST/api/orders/" -H "traceparent: $TP" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"items":[{"product_id":"p1","quantity":1,"price":1.5}],"currency":"GBP"}' | jq -r .id)
+kubectl --context $CTX -n apps port-forward deploy/payment-service 18083:8083 >/dev/null & PF=$!
+sleep 2
+curl -s -X POST localhost:18083/charge -H "traceparent: $TP" -H 'X-User-Role: service' \
+  -H 'X-User-Email: p11@example.com' -H 'Content-Type: application/json' \
+  -d '{"order_id":'"$ORDER"',"customer_id":"p11@example.com","amount":1.5,"currency":"GBP","method":"card"}'; echo
+kill $PF
+kubectl --context $CTX -n apps port-forward deploy/shipping-service 18085:8085 >/dev/null & PF=$!
+sleep 2
+curl -s -X POST localhost:18085/shipments -H "traceparent: $TP" -H 'X-User-Role: service' \
+  -H 'X-User-Email: p11@example.com' -H 'Content-Type: application/json' \
+  -d '{"order_id":'"$ORDER"',"recipient_name":"P11 check","city":"London","postcode":"SW1A 1AA"}'; echo
+kill $PF
+echo "trace $TRACE"
+```
+
+Wait a minute for the batches and the 60-second metric export. Then run these in New Relic's query builder, with the printed trace ID in place of `TRACE`:
+
+```sql
+SELECT count(*) FROM Span WHERE trace.id = 'TRACE' FACET service.name, name SINCE 30 minutes ago
+SELECT count(*) FROM Span WHERE service.name = 'worker' AND parent.id IS NULL SINCE 30 minutes ago
+SELECT count(*) FROM Span WHERE service.namespace = 'order-fulfilment' AND (url.path LIKE '%/healthz' OR url.path = '/livez') SINCE 30 minutes ago
+SELECT rate(count(http.server.request.duration), 1 minute) AS 'Requests a minute',
+  percentage(count(http.server.request.duration), WHERE http.response.status_code >= 500) AS 'Errors %',
+  percentile(http.server.request.duration, 95) AS 'p95 seconds'
+  FROM Metric WHERE service.namespace = 'order-fulfilment' FACET service.name, http.route SINCE 30 minutes ago
+```
+
+Expect, for the trace: api-gateway `POST /api/orders/` and its client span `HTTP POST`, order-service `POST /`, payment-service `POST /charge`, shipping-service `POST /shipments`, one `send order-events` from each of the three, and three worker `process order-events` spans. The trace map in New Relic's distributed tracing view shows the same five services. Expect 0 worker spans without a parent, since every message carried its sender's context. Expect 0 health check spans. The RED query lists each HTTP service by route pattern, such as `/charge`, never a raw path. It has no `/healthz` or `/livez` row. The worker and scheduler have no HTTP routes, so they don't appear there. Their spans do: `process order-events` and the job names, such as `expire_reservations`.
+
+Proven offline on 4 Dec 2026, with the pinned collector image on an OTLP receiver and a file exporter, and the stack in compose. One order through the gateway with no `traceparent` made one trace. It held the gateway's server and client spans, order-service's `POST /` and `send order-events`, and the worker's `process order-events` under it. Compose has the admin password, so there the order, a payment and a shipment all went through the gateway, with one `traceparent`. They made one trace of 15 spans across api-gateway, order, payment, shipping and the worker. Each `process order-events` sat under its own sender's span. The collector got no health check spans or routes, and no body size histograms. With the collector stopped, all seven HTTP services answered `/healthz` 200, and an order went through in 0.16 s. Each service logged one export error a batch. A gateway with a 10-minute batch delay still sent its span on SIGTERM, and exited 1.2 s later.
 
 ## Validate
 
