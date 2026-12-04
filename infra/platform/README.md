@@ -13,7 +13,7 @@
 - The Log Analytics workspace `log-aks-v2-platform`, with a 0.5 GB daily cap and the AKS control plane diagnostic setting, through [`../modules/loganalytics`](../modules/loganalytics/README.md). No Container Insights: New Relic does that job.
 - Private endpoints for the Key Vault and the state account's blob service (P3-14), with their records in the zones above. See [Private endpoints](#private-endpoints).
 - Network Contributor for the cluster identity on `rg-aks-v2-ingress`, the persistent group that holds Traefik's static IP (P4-03). See [Ingress public IP](#ingress-public-ip).
-- A federated credential for each workload identity in persistent, trusting this cluster's OIDC issuer and one ServiceAccount, and the Service Bus Data Sender and Receiver roles on the queue (P3-16, P3-17, P3-18). The subjects and roles are in `local.workload_identities` and `local.servicebus_roles`. See [`../modules/workload-identity`](../modules/workload-identity/README.md).
+- A federated credential for each workload identity in persistent, trusting this cluster's OIDC issuer and one ServiceAccount, and the Service Bus Data Sender and Receiver roles on the queue (P3-16, P3-17, P3-18). The subjects and roles are in `local.workload_identities` and `local.servicebus_roles`. The collector's `id-otel-cluster` also gets Monitoring Reader on the namespace, for its Service Bus metrics (P11-02). See [`../modules/workload-identity`](../modules/workload-identity/README.md).
 - Later: the other cluster-bound resources, through the modules in [`../modules`](../modules).
 
 AKS creates its own node resource group. This root doesn't manage it, and it goes when the cluster goes.

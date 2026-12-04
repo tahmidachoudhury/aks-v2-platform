@@ -113,7 +113,7 @@ Things to know:
 
 ## Access
 
-Local auth is off, so every client needs an Entra ID role on the namespace or the queue. The platform root gives the three publishers Azure Service Bus Data Sender and the worker Azure Service Bus Data Receiver. Both are scoped to the queue through the `queue_id` output (P3-17). The role matrix is in the [workload-identity README](../workload-identity/README.md#role-matrix). Your own account has no data role, so the test below sends from a pod signed in as a publisher and receives from one signed in as the worker.
+Local auth is off, so every client needs an Entra ID role on the namespace or the queue. The platform root gives the three publishers Azure Service Bus Data Sender and the worker Azure Service Bus Data Receiver. Both are scoped to the queue through the `queue_id` output (P3-17). The collector's `id-otel-cluster` holds Monitoring Reader on the namespace, which reads metrics but no message (P11-02). The role matrix is in the [workload-identity README](../workload-identity/README.md#role-matrix). Your own account has no data role, so the test below sends from a pod signed in as a publisher and receives from one signed in as the worker.
 
 ## Acceptance test
 

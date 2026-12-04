@@ -163,7 +163,9 @@ The OpenTelemetry Collector (P11-01, P11-04): two releases of one chart, an
 agent DaemonSet and a one-replica Deployment, each with its own values file.
 Both take the version from $otelVersion, so they never drift apart. The
 third source renders k8s/otel-collector, the ExternalSecrets both releases
-read, and serves the values files. See k8s/otel-collector/README.md.
+read, and serves the values files. otel-cluster also gets its workload
+identity's client ID and the subscription its azure_monitor receiver reads
+Service Bus metrics from. See k8s/otel-collector/README.md.
 It sits in wave 9 with the services, the last wave, which the root never
 waits on. So a missing licence key or a failed image pull leaves only this
 Application Degraded and never holds back data or the services.
@@ -187,6 +189,15 @@ spec:
         releaseName: otel-cluster
         valueFiles:
           - $values/k8s/otel-collector/values-cluster.yaml
+        valuesObject:
+          serviceAccount:
+            annotations:
+              azure.workload.identity/client-id: {{ index $azure.clientIds "otel-cluster" | quote }}
+          config:
+            receivers:
+              azure_monitor:
+                subscription_ids:
+                  - {{ $azure.subscriptionId | quote }}
     - {{- include "apps.repo" . | nindent 6 }}
       path: k8s/otel-collector
       ref: values

@@ -2,7 +2,7 @@
 # 0.166.0) from https://open-telemetry.github.io/opentelemetry-helm-charts,
 # released as otel-agent into platform by the otel-collector Application in
 # argocd/apps, which pins the version and reads this file. A DaemonSet: each
-# pod reads node and pod metrics from its own node's kubelet with
+# pod reads node, pod and PVC metrics from its own node's kubelet with
 # kubelet_stats, and nothing else. Design: README.md.
 
 mode: daemonset
@@ -24,6 +24,17 @@ presets:
   # (k8s.deployment.name and so on) that the kubelet doesn't report.
   kubernetesAttributes:
     enabled: true
+
+# One rule on top of the presets' ClusterRole: the kubelet's /pods, which
+# kubelet_stats reads for each volume's type and each pod's limits and
+# requests (extra_metadata_labels and the utilisation metrics below). On
+# Kubernetes 1.37 the kubelet authorises /pods as nodes/pods. nodes/proxy
+# would also do, but it reaches every kubelet endpoint, exec included.
+clusterRole:
+  rules:
+    - apiGroups: [""]
+      resources: ["nodes/pods"]
+      verbs: ["get"]
 
 # Restricted Pod Security. The image's user is 10001.
 podSecurityContext:
@@ -97,16 +108,41 @@ config:
     prometheus: null
     kubelet_stats:
       collection_interval: 60s
-      # Node and pod. Container metrics would repeat the pod's, since every
-      # pod here runs one container, and volume metrics add a series per
-      # mounted volume (O9).
-      metric_groups: [node, pod]
+      # Node, pod and volume. Container metrics would repeat the pod's,
+      # since every pod here runs one container. Volume metrics come for
+      # every mounted volume, so filter/volumes keeps only the PVCs.
+      metric_groups: [node, pod, volume]
+      # k8s.volume.type, read from the pod spec, is what tells a PVC apart.
+      # It also sets k8s.persistentvolumeclaim.name.
+      extra_metadata_labels: [k8s.volume.type]
+      metrics:
+        # Available and capacity are enough for a fill percentage.
+        k8s.volume.inodes:
+          enabled: false
+        k8s.volume.inodes.free:
+          enabled: false
+        k8s.volume.inodes.used:
+          enabled: false
+        # Memory against the limit, the one that OOM-kills. No pod here
+        # sets a CPU limit, so CPU is measured against the request.
+        k8s.pod.memory_limit_utilization:
+          enabled: true
+        k8s.pod.cpu_request_utilization:
+          enabled: true
 
   processors:
     memory_limiter:
       check_interval: 5s
       limit_percentage: 80
       spike_limit_percentage: 25
+    # Drops every volume but a PersistentVolumeClaim, before anything else
+    # touches it. Every pod has at least its projected token volume, and
+    # many a configMap, secret or emptyDir too. The PVCs are two, Postgres's
+    # and Redis's (O9).
+    filter/volumes:
+      error_mode: ignore
+      metric_conditions:
+        - HasPrefix(metric.name, "k8s.volume.") and resource.attributes["k8s.volume.type"] != "persistentVolumeClaim"
     # As in values-cluster.yaml. The preset sets the node filter.
     k8s_attributes:
       extract:
@@ -151,5 +187,5 @@ config:
       traces: null
       metrics:
         receivers: [kubelet_stats]
-        processors: [memory_limiter, k8s_attributes, resource, batch]
+        processors: [memory_limiter, filter/volumes, k8s_attributes, resource, batch]
         exporters: [otlp_http/newrelic]
