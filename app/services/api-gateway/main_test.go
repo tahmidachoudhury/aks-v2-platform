@@ -85,14 +85,21 @@ func fakeBackend(t *testing.T) *httptest.Server {
 	return srv
 }
 
+// keepRoutes puts back the routes, proxies and transport that newMux sets
+// when the test ends.
+func keepRoutes(t *testing.T) {
+	t.Helper()
+	origRoutes, origProxies, origUpstream := routes, proxies, upstream
+	t.Cleanup(func() { routes, proxies, upstream = origRoutes, origProxies, origUpstream })
+}
+
 // routeAllTo points every route at one backend, built the way main builds them.
 func routeAllTo(t *testing.T, backendURL string) {
 	t.Helper()
 	for _, v := range []string{"ORDER_SERVICE_URL", "INVENTORY_SERVICE_URL", "PAYMENT_SERVICE_URL", "NOTIFICATION_SERVICE_URL", "SHIPPING_SERVICE_URL"} {
 		t.Setenv(v, backendURL)
 	}
-	origRoutes, origProxies, origUpstream := routes, proxies, upstream
-	t.Cleanup(func() { routes, proxies, upstream = origRoutes, origProxies, origUpstream })
+	keepRoutes(t)
 	routes = newRoutes(backendURL)
 	if _, err := newMux(backendURL); err != nil {
 		t.Fatal(err)
@@ -610,8 +617,15 @@ func TestDropBaggage(t *testing.T) {
 }
 
 func TestNewMuxBadURL(t *testing.T) {
+	keepRoutes(t)
+	routes = nil
 	if _, err := newMux("://bad"); err == nil {
 		t.Error("newMux accepted an invalid dashboard URL")
+	}
+	// #254: a bad service URL stops the gateway at startup, naming the route
+	routes = map[string]string{"/api/orders": "://bad"}
+	if _, err := newMux("http://dashboard-api:8086"); err == nil || !strings.Contains(err.Error(), "route /api/orders") {
+		t.Errorf("newMux error = %v, want one naming route /api/orders", err)
 	}
 }
 
