@@ -275,13 +275,16 @@
         }
 
         // GET an /api/* path and return its JSON. Any status but 2xx throws with
-        // the server's message, such as the gateway's "rate limit exceeded", so
-        // the caller keeps what it last showed rather than drawing empty tables.
+        // the server's message, such as the gateway's "rate limit exceeded", and
+        // so does a 2xx whose body is not JSON, so the caller keeps what it last
+        // showed rather than drawing empty tables.
         async function getJSON(path) {
             const r = await api(path);
-            const d = await r.json().catch(() => ({}));
-            if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
-            return d;
+            if (!r.ok) {
+                const d = await r.json().catch(() => ({}));
+                throw new Error(d.error || 'HTTP ' + r.status);
+            }
+            return r.json().catch(() => { throw new Error('invalid response'); });
         }
 
         function loadFailed(what, e) {
@@ -527,8 +530,10 @@
 
         // Every 15 s while the page is visible, and at once when a hidden tab
         // comes back. A hidden tab sends nothing. The Services tab is the
-        // busiest at 7 requests a refresh: about 28 a minute, up to about 35
-        // with a click or a tab coming back.
+        // busiest at 8 requests a refresh, the stats and seven health probes:
+        // about 32 a minute, up to about 40 with a click or a tab coming back.
+        // The gateway's own /healthz is not rate limited, so about 28 of them,
+        // up to about 35, count against the limit.
         loggedIn.then(refresh);
         setInterval(() => { if (token && !document.hidden) refresh(); }, 15000);
         document.addEventListener('visibilitychange', () => { if (token && !document.hidden) refresh(); });
