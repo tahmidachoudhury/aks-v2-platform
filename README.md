@@ -143,7 +143,7 @@ flowchart TB
   reloader -.->|restarts readers of a changed Secret| appsns
   extdns -->|A records| dns
   certm -->|orders certificates| le
-  le -.->|HTTP-01 challenge| traefik
+  le -.->|"HTTP-01 challenge"| traefik
 
   %% Observability
   otel -->|OTLP| nr
