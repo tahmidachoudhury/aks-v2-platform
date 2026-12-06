@@ -248,7 +248,7 @@ Product catalogue and stock reservations.
 | GET    | `/products`          | List up to 100 products by name, with available stock                                              |
 | POST   | `/products`          | Create a product. Admin only. `id`, `name` and `sku` are required and trimmed, and `id` cannot contain `/` or be `.` or `..`. `price` and `stock` must not be negative. A create that breaks any of these rules gets 400. A duplicate `id` or `sku` gets 409, and a value the schema rejects, such as one too long or out of range, gets 400. The database's error text goes to the log, never the response |
 | Any    | `/products/{id}`     | Get one product                                                                                    |
-| POST   | `/reserve`           | Reserve stock for an order in one transaction with row locks. Reservations expire after 15 minutes. Admin and service only |
+| POST   | `/reserve`           | Reserve stock for an order in one transaction with row locks. An item `quantity` below 1 returns 400 before any lock. Each reservation gets an `expires_at` 15 minutes out, but the scheduler expires it only if its order row does not exist or, as a backstop, its order is still `pending` 2 hours after it was created. Any other order's reservation is held until the order ships, is delivered or is cancelled. Admin and service only |
 | POST   | `/release`           | Release an order's active reservations. It marks them `released` with a conditional UPDATE before returning their stock, so a reservation the scheduler expires at the same time is returned once. Admin and service only |
 | POST   | `/fulfil`            | Fulfil an order's active reservations once it has shipped (#134). It marks them `fulfilled` with the same conditional UPDATE, then takes each quantity off both `stock` and `reserved`, in one transaction. A repeat call claims nothing and changes no stock. Answers `{"order_id", "fulfilled": n}`. Admin and service only |
 | Any    | `/low-stock`         | Products with under 10 available                                                                   |
@@ -269,7 +269,7 @@ Product catalogue and stock reservations.
 
 **Notes:**
 
-- Reservation expiry and settling rely on scheduler's `expire_reservations` job. This service never expires reservations or deducts stock on its own: the scheduler calls `/fulfil` for shipped and delivered orders and `/release` for cancelled ones. A reservation's status is `active`, `released`, `expired` or `fulfilled`.
+- Reservation expiry and settling rely on scheduler's `expire_reservations` job. This service never expires reservations or deducts stock on its own: the scheduler calls `/fulfil` for shipped and delivered orders and `/release` for cancelled ones, and expires only reservations whose order row does not exist or whose order is still `pending` 2 hours after it was created. A reservation's status is `active`, `released`, `expired` or `fulfilled`.
 - Only `admin` can create products. Only `admin` and `service` can reserve, release or fulfil stock. See [Identity and roles](#identity-and-roles).
 - Schema migrations run on every pod start.
 
@@ -472,18 +472,19 @@ Timed background jobs that work directly on other services' tables.
 
 **Events:** none directly. Cancelling through order-service publishes `order.status_changed`.
 
-**Outbound calls:** order-service `PUT /status` and inventory-service `POST /release` for abandoned orders, and inventory-service `POST /fulfil` and `POST /release` to settle reservations, sent with `X-User-Email: scheduler` and `X-User-Role: service`. Comments mention payment-service `/charge` for retries and notification-service for the digest, with no code.
+**Outbound calls:** order-service `PUT /status` to cancel abandoned orders, and inventory-service `POST /fulfil` and `POST /release` to settle reservations, sent with `X-User-Email: scheduler` and `X-User-Role: service`. Comments mention payment-service `/charge` for retries and notification-service for the digest, with no code.
 
 **Notes:**
 
 - Each job runs once at startup and then on a ticker:
-  - `expire_reservations`, every minute, expires and then settles reservations by their order's status (#134). Expiry goes first since it needs only the database, so a slow inventory-service cannot hold it up:
+  - `expire_reservations`, every minute, expires and then settles reservations by their order's status (#134). Expiry goes first since it needs only the database, so a slow inventory-service cannot hold it up. Every order that exists keeps its reservation until it ships, is delivered or is cancelled:
     - Shipped or delivered: it calls inventory-service's `POST /fulfil`, which takes the quantity off `stock` and `reserved` once.
     - Cancelled: it calls `POST /release`, which returns the stock.
-    - Confirmed or processing: the reservation is held. It never expires, so a paid order keeps its stock until it ships.
-    - Pending, or no order row, and past `expires_at`: it expires the reservation itself in `products` and `reservations`, one transaction per reservation. It moves the reservation from `active` to `expired` with a conditional UPDATE that checks the order is still pending as of that statement, so overlapping runs return its stock once and an order confirmed before the run keeps it.
+    - Pending, confirmed or processing: the reservation is held. A pending order's is released once the order is cancelled, by the customer, an admin or `abandoned_carts` after 30 minutes, so an abandoned cart holds its stock for about 30 to 36 minutes. A paid order keeps its stock until it ships.
+    - No order row, and past `expires_at`: it expires the reservation itself in `products` and `reservations`, one transaction per reservation, and logs `Expired N reservations with no order`. It moves the reservation from `active` to `expired` with a conditional UPDATE that checks its condition again, so overlapping runs return its stock once.
+    - Still `pending` 2 hours after the order was created, or `pending` with no `created_at`, which `abandoned_carts` never cancels, and past `expires_at`: it expires the reservation the same way, as a backstop for an `abandoned_carts` that fails to cancel. It counts these apart and logs `WARNING: Expired N reservations of orders pending over 120 minutes: abandoned_carts may be failing`. The 2 hours is 4 times the 30-minute cutoff, so `abandoned_carts` has had 18 runs to cancel the order first and a backstop expiry means it is failing, not late. An order confirmed after its reservation expired this way ships without one and deducts nothing.
     - A failed call or reservation is logged and retried on the next run. An order with no active reservation deducts nothing. The job keeps its old name, which its span and the runbooks use.
-  - `abandoned_carts`, every 5 minutes: cancels `pending` orders older than 30 minutes through order-service's `PUT /status`, then releases their stock through inventory-service's `POST /release`. If the cancel fails, the order stays `pending` and the next run retries it. If the release fails, `expire_reservations` releases the stock on its next run.
+  - `abandoned_carts`, every 5 minutes: cancels `pending` orders older than 30 minutes through order-service's `PUT /status`. If the cancel fails, the order stays `pending` and the next run retries it. This cancel is what ends an abandoned cart's reservation, but the job doesn't release the stock itself. The next `expire_reservations` run does, as for any cancelled order, keyed on the order's status at that moment, so the stock comes back up to a minute after the cancel. order-service doesn't check the status it read before writing the new one, so a confirm racing the cancel can land after it and win. If the confirm lands before the next settle run, the order keeps its reservation, which a release here would have taken. If it lands after that run has released the cancelled order's reservation, the order ends up confirmed with no reservation and deducts nothing when it ships. That lost update in order-service is a separate issue.
   - `retry_failed_payments`, every 15 minutes: counts failed payments from the last hour and logs the count. It retries nothing.
   - `daily_digest`, every hour: logs order and revenue counts.
   - `cleanup_old_events`, every 30 minutes: deletes `order_events` rows older than 90 days.

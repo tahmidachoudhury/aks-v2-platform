@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -116,6 +117,40 @@ func mockDB(t *testing.T) sqlmock.Sqlmock {
 
 func sqlText(s string) string { return regexp.QuoteMeta(s) }
 
+// The expiry SQL. A reservation expires when its order row does not exist or,
+// as the backstop for abandoned_carts, when its order is still pending 2 hours
+// after it was created or has no created_at. Any other order keeps its
+// reservation until settleReservations ends it (#134). The list also says
+// which of the two each reservation is.
+const (
+	orderMissingSQL = "NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id)"
+	expirableSQL    = "(" + orderMissingSQL + " OR EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id AND orders.status = 'pending' AND (orders.created_at < NOW() - INTERVAL '120 minutes' OR orders.created_at IS NULL)))"
+)
+
+var (
+	expiredList  = sqlText("SELECT id, " + orderMissingSQL + " FROM reservations WHERE status = 'active' AND expires_at < NOW() AND " + expirableSQL)
+	orderLock    = sqlText("SELECT 1 FROM orders WHERE id = (SELECT order_id FROM reservations WHERE id = $1) FOR SHARE")
+	expiredClaim = sqlText("UPDATE reservations SET status = 'expired' WHERE id = $1 AND status = 'active' AND " + expirableSQL)
+)
+
+// orphans is the expiry list's reply for reservations whose order row does
+// not exist.
+func orphans(ids ...int) *sqlmock.Rows {
+	rows := sqlmock.NewRows([]string{"id", "orphaned"})
+	for _, id := range ids {
+		rows.AddRow(id, true)
+	}
+	return rows
+}
+
+// beginExpiry expects the start of expireReservation's transaction for
+// reservation id: BEGIN, then the share lock on its order row, which comes
+// before the claim so a confirm in flight is either seen or made to wait.
+func beginExpiry(mock sqlmock.Sqlmock, id int) {
+	mock.ExpectBegin()
+	mock.ExpectExec(orderLock).WithArgs(id).WillReturnResult(sqlmock.NewResult(0, 1))
+}
+
 // call is one request a fake backend received.
 type call struct {
 	Service string
@@ -158,13 +193,16 @@ func fakeBackends(t *testing.T, status func(service string, orderID int) int) fu
 }
 
 // Pins #123: abandoned orders are cancelled through order-service's state
-// machine, not with a direct UPDATE, and their stock is released after.
+// machine, not with a direct UPDATE. Pins #134: the job never calls
+// inventory-service. The next expire_reservations run releases a cancelled
+// order's stock, keyed on the order's status at that moment, so a confirm
+// that wins the race with the cancel keeps its stock only if its write lands
+// before that run settles the order. One that lands after leaves a confirmed
+// order with no reservation, through order-service's unconditional status
+// write, a separate issue.
 func TestDetectAbandonedOrders(t *testing.T) {
 	cancel := func(id int) call {
 		return call{"order", http.MethodPut, "/status", "scheduler", map[string]interface{}{"order_id": float64(id), "new_status": "cancelled"}}
-	}
-	release := func(id int) call {
-		return call{"inventory", http.MethodPost, "/release", "scheduler", map[string]interface{}{"order_id": float64(id)}}
 	}
 	ok := func(string, int) int { return http.StatusOK }
 
@@ -175,13 +213,19 @@ func TestDetectAbandonedOrders(t *testing.T) {
 		want   []call
 	}{
 		{
-			name:   "cancels then releases stock",
+			name:   "cancels and leaves the release to expire_reservations",
 			orders: []int{5},
 			status: ok,
-			want:   []call{cancel(5), release(5)},
+			want:   []call{cancel(5)},
 		},
 		{
-			name:   "refused cancel leaves the stock reserved",
+			name:   "cancels every abandoned order and never calls inventory-service",
+			orders: []int{5, 6, 7},
+			status: ok,
+			want:   []call{cancel(5), cancel(6), cancel(7)},
+		},
+		{
+			name:   "refused cancel is left for the next run",
 			orders: []int{5},
 			status: func(s string, _ int) int {
 				if s == "order" {
@@ -192,17 +236,6 @@ func TestDetectAbandonedOrders(t *testing.T) {
 			want: []call{cancel(5)},
 		},
 		{
-			name:   "failed release is not retried",
-			orders: []int{5},
-			status: func(s string, _ int) int {
-				if s == "inventory" {
-					return http.StatusInternalServerError
-				}
-				return http.StatusOK
-			},
-			want: []call{cancel(5), release(5)},
-		},
-		{
 			name:   "one failure does not stop the rest",
 			orders: []int{5, 6},
 			status: func(s string, id int) int {
@@ -211,7 +244,7 @@ func TestDetectAbandonedOrders(t *testing.T) {
 				}
 				return http.StatusOK
 			},
-			want: []call{cancel(5), cancel(6), release(6)},
+			want: []call{cancel(5), cancel(6)},
 		},
 		{
 			name:   "nothing abandoned",
@@ -234,7 +267,13 @@ func TestDetectAbandonedOrders(t *testing.T) {
 
 			detectAbandonedOrders(context.Background())
 
-			got, _ := json.Marshal(calls())
+			made := calls()
+			for _, c := range made {
+				if c.Service == "inventory" {
+					t.Errorf("called inventory-service %s %s, want no call", c.Method, c.Path)
+				}
+			}
+			got, _ := json.Marshal(made)
 			want, _ := json.Marshal(tt.want)
 			if string(got) != string(want) {
 				t.Errorf("calls:\n got  %s\n want %s", got, want)
@@ -381,6 +420,35 @@ func TestCallServiceDecodes(t *testing.T) {
 	}
 }
 
+// A 2xx body that fails to decode is still read to the end, so its
+// connection is reused rather than closed. The decoder stops at the bad JSON
+// after its first read. With a body of a few KB, closing it unread still let
+// the connection be reused in most runs, so the body is 1 MiB, which an
+// unread close never leaves reusable.
+func TestCallServiceReusesConnectionAfterDecodeError(t *testing.T) {
+	var conns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "not json"+strings.Repeat(" ", 1<<20))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	for i := 0; i < 3; i++ {
+		var got map[string]int
+		if code, err := callService(context.Background(), http.MethodPost, srv.URL, nil, &got); err == nil || code != http.StatusOK {
+			t.Fatalf("callService = %d, %v; want 200 and a decode error", code, err)
+		}
+	}
+	if n := conns.Load(); n != 1 {
+		t.Errorf("opened %d connections for 3 calls, want 1", n)
+	}
+}
+
 // Pins #19: runEvery runs the job straight away, starts no new run after the
 // context is cancelled, and does not return while a run is in progress.
 func TestRunEveryFinishesRunningJob(t *testing.T) {
@@ -462,10 +530,9 @@ func TestJobsStopWhenCancelled(t *testing.T) {
 // leaves the rest active for the next run.
 func TestExpireReservationsStopsMidLoop(t *testing.T) {
 	mock := mockDB(t)
-	mock.ExpectQuery(sqlText("SELECT id FROM reservations")).WillReturnRows(
-		sqlmock.NewRows([]string{"id"}).AddRow(1).AddRow(2).AddRow(3))
-	mock.ExpectBegin()
-	mock.ExpectQuery(sqlText("UPDATE reservations SET status = 'expired'")).WithArgs(1).
+	mock.ExpectQuery(expiredList).WillReturnRows(orphans(1, 2, 3))
+	beginExpiry(mock, 1)
+	mock.ExpectQuery(expiredClaim).WithArgs(1).
 		WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}).AddRow("p1", 2))
 	// Shutdown starts while the first stock update runs
 	mock.ExpectExec(sqlText("UPDATE products")).WithArgs(2, "p1").
@@ -552,7 +619,7 @@ func TestRunEveryRepeats(t *testing.T) {
 // stock is returned, so overlapping runs return it once. Errors roll back
 // that reservation and the run moves on.
 func TestExpireReservations(t *testing.T) {
-	claim := sqlText("UPDATE reservations SET status = 'expired'")
+	claim := expiredClaim
 	release := sqlText("UPDATE products SET reserved = GREATEST(reserved - $1, 0)")
 	claimed := func(product string, qty int) *sqlmock.Rows {
 		return sqlmock.NewRows([]string{"product_id", "quantity"}).AddRow(product, qty)
@@ -570,35 +637,35 @@ func TestExpireReservations(t *testing.T) {
 					product string
 					qty     int
 				}{{1, "p1", 2}, {2, "p2", 1}} {
-					mock.ExpectBegin()
+					beginExpiry(mock, r.id)
 					mock.ExpectQuery(claim).WithArgs(r.id).WillReturnRows(claimed(r.product, r.qty))
 					mock.ExpectExec(release).WithArgs(r.qty, r.product).WillReturnResult(sqlmock.NewResult(0, 1))
 					mock.ExpectCommit()
 				}
 			},
-			want: "Expired 2 reservations",
+			want: "Expired 2 reservations with no order",
 		},
 		{
 			name: "already expired by another run is skipped",
 			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin()
+				beginExpiry(mock, 1)
 				mock.ExpectQuery(claim).WithArgs(1).WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}))
 				mock.ExpectRollback()
-				mock.ExpectBegin()
+				beginExpiry(mock, 2)
 				mock.ExpectQuery(claim).WithArgs(2).WillReturnRows(claimed("p2", 1))
 				mock.ExpectExec(release).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
 				mock.ExpectCommit()
 			},
-			want: "Expired 1 reservations",
+			want: "Expired 1 reservations with no order",
 		},
 		{
 			name: "failed stock update rolls back and moves on",
 			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin()
+				beginExpiry(mock, 1)
 				mock.ExpectQuery(claim).WithArgs(1).WillReturnRows(claimed("p1", 2))
 				mock.ExpectExec(release).WithArgs(2, "p1").WillReturnError(errors.New("db down"))
 				mock.ExpectRollback()
-				mock.ExpectBegin()
+				beginExpiry(mock, 2)
 				mock.ExpectQuery(claim).WithArgs(2).WillReturnRows(claimed("p2", 1))
 				mock.ExpectExec(release).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
 				mock.ExpectCommit()
@@ -608,22 +675,36 @@ func TestExpireReservations(t *testing.T) {
 		{
 			name: "failed claim and failed commit are logged",
 			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin()
+				beginExpiry(mock, 1)
 				mock.ExpectQuery(claim).WithArgs(1).WillReturnError(errors.New("lock timeout"))
 				mock.ExpectRollback()
-				mock.ExpectBegin()
+				beginExpiry(mock, 2)
 				mock.ExpectQuery(claim).WithArgs(2).WillReturnRows(claimed("p2", 1))
 				mock.ExpectExec(release).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
 				mock.ExpectCommit().WillReturnError(errors.New("serialization failure"))
 			},
 			want: "reservation 2: serialization failure",
 		},
+		{
+			// No claim runs for reservation 1: sqlmock fails any statement
+			// not expected
+			name: "failed order lock rolls back and moves on",
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectExec(orderLock).WithArgs(1).WillReturnError(errors.New("deadlock detected"))
+				mock.ExpectRollback()
+				beginExpiry(mock, 2)
+				mock.ExpectQuery(claim).WithArgs(2).WillReturnRows(claimed("p2", 1))
+				mock.ExpectExec(release).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			},
+			want: "reservation 1: deadlock detected",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mock := mockDB(t)
-			mock.ExpectQuery(sqlText("SELECT id FROM reservations")).WillReturnRows(
-				sqlmock.NewRows([]string{"id"}).AddRow(1).AddRow(2))
+			mock.ExpectQuery(expiredList).WillReturnRows(orphans(1, 2))
 			tt.setup(mock)
 			var logs bytes.Buffer
 			log.SetOutput(&logs)
@@ -644,14 +725,15 @@ func TestExpireReservationsQueryErrors(t *testing.T) {
 		rows func(mock sqlmock.Sqlmock)
 	}{
 		{"query fails", func(mock sqlmock.Sqlmock) {
-			mock.ExpectQuery(sqlText("SELECT id FROM reservations")).WillReturnError(errors.New("db down"))
+			mock.ExpectQuery(expiredList).WillReturnError(errors.New("db down"))
 		}},
 		{"scan fails", func(mock sqlmock.Sqlmock) {
-			mock.ExpectQuery(sqlText("SELECT id FROM reservations")).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("not-a-number"))
+			mock.ExpectQuery(expiredList).WillReturnRows(
+				sqlmock.NewRows([]string{"id", "orphaned"}).AddRow("not-a-number", true))
 		}},
 		{"row error", func(mock sqlmock.Sqlmock) {
-			mock.ExpectQuery(sqlText("SELECT id FROM reservations")).WillReturnRows(
-				sqlmock.NewRows([]string{"id"}).AddRow(1).RowError(0, errors.New("connection reset")))
+			mock.ExpectQuery(expiredList).WillReturnRows(
+				orphans(1).RowError(0, errors.New("connection reset")))
 		}},
 	}
 	for _, tt := range tests {
@@ -664,25 +746,23 @@ func TestExpireReservationsQueryErrors(t *testing.T) {
 	}
 }
 
-// #134: a reservation whose order has left pending is held. Neither the list
-// of expired reservations nor the claim of one may take it. The claim checks
-// the order again as of its own snapshot, so an order confirmed before the
-// run keeps its stock.
-func TestExpireReservationsHoldsOrdersPastPending(t *testing.T) {
-	held := sqlText("AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id AND orders.status <> 'pending')")
+// #134: a reservation whose order exists is held, unless the order is still
+// pending 2 hours after it was created. The list asks only for expirable
+// reservations, and the claim checks again. Here reservation 2 is no longer
+// expirable by the time of its claim, so the claim takes nothing and it stays
+// active. sqlmock runs no SQL. The condition itself was checked against
+// Postgres 16.
+func TestExpireReservationsOnlyExpirable(t *testing.T) {
 	mock := mockDB(t)
-	mock.ExpectQuery(sqlText("SELECT id FROM reservations WHERE status = 'active' AND expires_at < NOW() ") + held).
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1).AddRow(2))
-	mock.ExpectBegin()
-	mock.ExpectQuery(sqlText("UPDATE reservations SET status = 'expired' WHERE id = $1 AND status = 'active' ") + held).WithArgs(1).
+	mock.ExpectQuery(expiredList).WillReturnRows(orphans(1, 2))
+	beginExpiry(mock, 1)
+	mock.ExpectQuery(expiredClaim).WithArgs(1).
 		WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}).AddRow("p1", 2))
 	mock.ExpectExec(sqlText("UPDATE products SET reserved = GREATEST(reserved - $1, 0)")).WithArgs(2, "p1").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
-	// Order 2 was confirmed after the list: the claim takes nothing
-	mock.ExpectBegin()
-	mock.ExpectQuery(sqlText("UPDATE reservations SET status = 'expired'") + ".*" + held).WithArgs(2).
-		WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}))
+	beginExpiry(mock, 2)
+	mock.ExpectQuery(expiredClaim).WithArgs(2).WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}))
 	mock.ExpectRollback()
 	var logs bytes.Buffer
 	log.SetOutput(&logs)
@@ -690,8 +770,82 @@ func TestExpireReservationsHoldsOrdersPastPending(t *testing.T) {
 
 	expireReservations(context.Background())
 
-	if !strings.Contains(logs.String(), "Expired 1 reservations") {
+	if !strings.Contains(logs.String(), "Expired 1 reservations with no order") {
 		t.Errorf("logs = %q, want 1 expired", logs.String())
+	}
+}
+
+// #134: the backstop's expiries, of orders still pending 2 hours after they
+// were created, are counted apart from those with no order row and logged as
+// a warning about abandoned_carts. Only claimed reservations count.
+func TestExpireReservationsBackstop(t *testing.T) {
+	const warning = "WARNING: Expired %d reservations of orders pending over 120 minutes: abandoned_carts may be failing"
+	type listed struct {
+		id       int
+		orphaned bool
+		claimed  bool
+	}
+	tests := []struct {
+		name     string
+		listed   []listed
+		wantLogs []string
+		notLogs  []string
+	}{
+		{
+			name:     "counts each kind apart",
+			listed:   []listed{{1, true, true}, {2, false, true}, {3, false, true}, {4, true, true}},
+			wantLogs: []string{"Expired 2 reservations with no order", fmt.Sprintf(warning, 2)},
+		},
+		{
+			name:     "only the backstop's",
+			listed:   []listed{{2, false, true}},
+			wantLogs: []string{fmt.Sprintf(warning, 1)},
+			notLogs:  []string{"with no order"},
+		},
+		{
+			name:    "a backstop claim that takes nothing is not counted",
+			listed:  []listed{{1, true, true}, {2, false, false}},
+			notLogs: []string{"WARNING"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := mockDB(t)
+			rows := sqlmock.NewRows([]string{"id", "orphaned"})
+			for _, r := range tt.listed {
+				rows.AddRow(r.id, r.orphaned)
+			}
+			mock.ExpectQuery(expiredList).WillReturnRows(rows)
+			for _, r := range tt.listed {
+				beginExpiry(mock, r.id)
+				claim := sqlmock.NewRows([]string{"product_id", "quantity"})
+				if !r.claimed {
+					mock.ExpectQuery(expiredClaim).WithArgs(r.id).WillReturnRows(claim)
+					mock.ExpectRollback()
+					continue
+				}
+				mock.ExpectQuery(expiredClaim).WithArgs(r.id).WillReturnRows(claim.AddRow("p1", 1))
+				mock.ExpectExec(sqlText("UPDATE products SET reserved = GREATEST(reserved - $1, 0)")).WithArgs(1, "p1").
+					WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			}
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(io.Discard) })
+
+			expireReservations(context.Background())
+
+			for _, want := range tt.wantLogs {
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("logs = %q, want %q", logs.String(), want)
+				}
+			}
+			for _, not := range tt.notLogs {
+				if strings.Contains(logs.String(), not) {
+					t.Errorf("logs = %q, want no %q", logs.String(), not)
+				}
+			}
+		})
 	}
 }
 
@@ -709,8 +863,10 @@ func TestSettleReservations(t *testing.T) {
 		name      string
 		orders    [][2]interface{} // order id, status
 		replies   map[int]reply    // by order id. Default: 200, 1 settled
+		body      string           // when set, every reply's body in place of the JSON
 		want      []string         // inventory calls, as "path order"
 		wantLogs  string
+		notLogs   string
 		noSettled bool // no "Settled" line at all
 	}{
 		{
@@ -740,6 +896,17 @@ func TestSettleReservations(t *testing.T) {
 			replies:  map[int]reply{1: {http.StatusInternalServerError, 0}},
 			want:     []string{"/fulfil 1", "/fulfil 2"},
 			wantLogs: "/fulfil for shipped order #1 failed (status 500)",
+		},
+		{
+			// inventory committed the claim, so it is not a failure, but
+			// there is no count to add
+			name:      "a 200 whose body cannot be read succeeds uncounted",
+			orders:    [][2]interface{}{{1, "shipped"}},
+			body:      "not json",
+			want:      []string{"/fulfil 1"},
+			wantLogs:  "/fulfil for shipped order #1 succeeded (status 200), but its count could not be read",
+			notLogs:   "failed",
+			noSettled: true,
 		},
 		{name: "nothing to settle", want: nil, noSettled: true},
 	}
@@ -772,6 +939,10 @@ func TestSettleReservations(t *testing.T) {
 					rep = reply{http.StatusOK, 1}
 				}
 				w.WriteHeader(rep.code)
+				if tt.body != "" {
+					io.WriteString(w, tt.body)
+					return
+				}
 				outcome := map[string]string{"/fulfil": "fulfilled", "/release": "released"}[r.URL.Path]
 				json.NewEncoder(w).Encode(map[string]int{"order_id": req.OrderID, outcome: rep.settled})
 			}))
@@ -793,6 +964,9 @@ func TestSettleReservations(t *testing.T) {
 			if !strings.Contains(logs.String(), tt.wantLogs) {
 				t.Errorf("logs = %q, want %q", logs.String(), tt.wantLogs)
 			}
+			if tt.notLogs != "" && strings.Contains(logs.String(), tt.notLogs) {
+				t.Errorf("logs = %q, want no %q", logs.String(), tt.notLogs)
+			}
 			if tt.noSettled && strings.Contains(logs.String(), "Settled") {
 				t.Errorf("logs = %q, want no Settled line", logs.String())
 			}
@@ -805,8 +979,7 @@ func TestSettleReservations(t *testing.T) {
 // queries in order.
 func TestReconcileReservations(t *testing.T) {
 	mock := mockDB(t)
-	mock.ExpectQuery(sqlText("SELECT id FROM reservations")).
-		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery(expiredList).WillReturnRows(orphans())
 	mock.ExpectQuery(sqlText("SELECT DISTINCT r.order_id, o.status FROM reservations r")).
 		WillReturnRows(sqlmock.NewRows([]string{"order_id", "status"}))
 	fakeBackends(t, func(string, int) int { return http.StatusOK })

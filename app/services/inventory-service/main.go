@@ -312,6 +312,14 @@ func handleReserve(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
+	// A zero quantity reserves nothing, and a negative one would raise stock
+	// once /fulfil deducts it (#134), so either is refused before any lock
+	for _, item := range req.Items {
+		if item.Quantity <= 0 {
+			httpError(w, fmt.Sprintf("invalid quantity for %s: %d, must be at least 1", item.ProductID, item.Quantity), http.StatusBadRequest)
+			return
+		}
+	}
 
 	tx, err := db.Begin()
 	if err != nil {
@@ -320,6 +328,11 @@ func handleReserve(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
+	// The scheduler expires a reservation, never before expiresAt, only when
+	// its order row does not exist or, as a backstop for abandoned_carts, its
+	// order is still pending 2 hours after it was created. Any other order's
+	// reservation is held until the order ships, is delivered or is cancelled,
+	// so for it expiresAt has no effect (#134).
 	expiresAt := time.Now().Add(15 * time.Minute)
 
 	// Lock the products by id, the order /fulfil and /release lock them in

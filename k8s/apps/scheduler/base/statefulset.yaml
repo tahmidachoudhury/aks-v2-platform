@@ -1,4 +1,4 @@
-# Runs five jobs on in-process tickers: expiring reservations, cancelling
+# Runs five jobs on in-process tickers: settling reservations, cancelling
 # abandoned orders and so on. Its port serves only /livez and /healthz.
 #
 # A one-replica StatefulSet, not a Deployment, so two copies never run. The
