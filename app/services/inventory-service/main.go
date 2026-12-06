@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -14,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 var db *sql.DB
@@ -217,7 +218,9 @@ func handleProducts(w http.ResponseWriter, r *http.Request) {
 			p.ID, p.Name, p.SKU, p.Price, p.Stock,
 		)
 		if err != nil {
-			httpError(w, "failed to create product: "+err.Error(), http.StatusConflict)
+			log.Printf("create product failed: %v", err)
+			msg, code := createError(err)
+			httpError(w, msg, code)
 			return
 		}
 
@@ -228,6 +231,25 @@ func handleProducts(w http.ResponseWriter, r *http.Request) {
 	default:
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// createError maps a failed product INSERT to a message and status for the
+// caller. The driver's own text names columns, types and constraints, so it
+// goes to the log, never the response. A duplicate id or sku is a conflict.
+// A value the schema rejects is the caller's error: a check violation, or a
+// data exception such as a string too long or a number out of range.
+// Anything else, such as a lost connection, is the server's.
+func createError(err error) (string, int) {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		switch {
+		case pqErr.Code == "23505": // unique_violation
+			return "a product with this id or sku already exists", http.StatusConflict
+		case pqErr.Code == "23514", pqErr.Code.Class() == "22": // check_violation, data_exception
+			return "a value is too long or out of range", http.StatusBadRequest
+		}
+	}
+	return "failed to create product", http.StatusInternalServerError
 }
 
 func handleProduct(w http.ResponseWriter, r *http.Request) {

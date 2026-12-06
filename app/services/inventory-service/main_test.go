@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/lib/pq"
 )
 
 func TestMain(m *testing.M) {
@@ -280,13 +281,7 @@ func TestHandleProducts(t *testing.T) {
 					WillReturnResult(sqlmock.NewResult(1, 1))
 			},
 		},
-		{
-			name: "create duplicate", method: http.MethodPost, body: `{"id":"p1","name":"Mug","sku":"MUG-1"}`, want: http.StatusConflict,
-			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectExec(sqlText("INSERT INTO products")).WillReturnError(errors.New("duplicate key"))
-			},
-		},
-		// #142: no SQL is expected, so an INSERT would fail with 409, not 400
+		// #142: no SQL is expected, so an INSERT would fail with 500, not 400
 		{name: "create with empty id", method: http.MethodPost, body: `{"id":"","name":"Mug","sku":"MUG-1"}`, want: http.StatusBadRequest},
 		{name: "create with empty name", method: http.MethodPost, body: `{"id":"p1","name":"","sku":"MUG-1"}`, want: http.StatusBadRequest},
 		{name: "create with empty sku", method: http.MethodPost, body: `{"id":"p1","name":"Mug"}`, want: http.StatusBadRequest},
@@ -338,6 +333,52 @@ func TestHandleProducts(t *testing.T) {
 				if len(got) != 1 || got[0].Available != 6 {
 					t.Errorf("products = %+v, want available 6", got)
 				}
+			}
+		})
+	}
+}
+
+// #181: a failed INSERT is a 409 only for a duplicate, a 400 for a value the
+// schema rejects and a 500 otherwise. The driver's text never reaches the
+// caller.
+func TestCreateProductInsertErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"duplicate id or sku", &pq.Error{Code: "23505", Message: `duplicate key value violates unique constraint "products_sku_key"`}, http.StatusConflict},
+		{"value too long", &pq.Error{Code: "22001", Message: "value too long for type character varying(50)"}, http.StatusBadRequest},
+		{"number out of range", &pq.Error{Code: "22003", Message: "numeric field overflow"}, http.StatusBadRequest},
+		{"check violation", &pq.Error{Code: "23514", Message: `new row for relation "products" violates check constraint "products_price_check"`}, http.StatusBadRequest},
+		{"other database error", &pq.Error{Code: "57P01", Message: "terminating connection due to administrator command"}, http.StatusInternalServerError},
+		{"database unreachable", errors.New("dial tcp 10.0.0.5:5432: connect: connection refused"), http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := mockDB(t)
+			mock.ExpectExec(sqlText("INSERT INTO products")).WillReturnError(tt.err)
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/products", strings.NewReader(`{"id":"p1","name":"Mug","sku":"MUG-1","price":8.5,"stock":10}`))
+			req.Header.Set("X-User-Role", "admin")
+			handleProducts(rec, req)
+
+			if rec.Code != tt.want {
+				t.Errorf("status = %d, want %d", rec.Code, tt.want)
+			}
+			var got struct {
+				Error string `json:"error"`
+			}
+			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil || got.Error == "" {
+				t.Fatalf("body is not a JSON error: %v", err)
+			}
+			msg := tt.err.Error()
+			if pqErr, ok := tt.err.(*pq.Error); ok {
+				msg = pqErr.Message
+			}
+			if strings.Contains(got.Error, msg) || strings.Contains(got.Error, "pq:") {
+				t.Errorf("error %q carries the driver's text %q", got.Error, msg)
 			}
 		})
 	}
