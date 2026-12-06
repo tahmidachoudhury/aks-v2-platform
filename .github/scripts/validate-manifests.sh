@@ -13,7 +13,9 @@
 #    - A path with a kustomize block is built in a copy of its folder after
 #      the block is applied the way Argo CD applies it: kustomize edit set
 #      image for each image, then the patches added to the kustomization's
-#      own. So a base change that breaks an inline patch fails here.
+#      own. A base change that breaks an inline patch fails here: a patch
+#      that errors, a patch target that matches no resource, or a
+#      *_FROM_ARGOCD or ACR_LOGIN_SERVER placeholder left in the output.
 #    - A chart is pulled at its pinned version and rendered with its value
 #      files, where $values is this checkout, then its valuesObject, which
 #      wins, as in Argo CD. CRDs are included.
@@ -120,7 +122,7 @@ fi
 # 3a. A path source with a kustomize block, built as Argo CD builds it.
 # Takes the Application's name and the source as JSON.
 build_kustomize_source() {
-  local app=$1 src=$2 path copy kfile image patches
+  local app=$1 src=$2 path copy kfile image patches out docs target bad=
   path=$(jq -r .path <<< "$src")
   copy=$(mktemp -d "$work/kustomize-$app.XXXX")
   # The whole top-level folder, so the bases an overlay points at come too.
@@ -136,7 +138,39 @@ build_kustomize_source() {
   if [[ -n "$patches" ]]; then
     PATCHES=$patches yq -i '.patches = (.patches // []) + env(PATCHES)' "$kfile" || return 1
   fi
-  kustomize build "$copy/$path"
+  out=$(kustomize build "$copy/$path") || return 1
+
+  # kustomize skips a patch whose target matches nothing, so a base change
+  # that moves a target still builds. Each target must select at least one
+  # resource, by the fields kustomize matches on, where name is a regex.
+  docs=$(yq ea -o=json -I0 '[.]' <<< "$out") || return 1
+  while IFS= read -r target; do
+    if ! jq -e --argjson t "$target" '[.[] | select(
+        ($t.kind == null or .kind == $t.kind)
+        and ($t.name == null or (.metadata.name | test("^(" + $t.name + ")$")))
+        and ($t.namespace == null or .metadata.namespace == $t.namespace)
+        and ($t.group == null or (.apiVersion | if contains("/") then split("/")[0] else "" end) == $t.group)
+        and ($t.version == null or (.apiVersion | split("/") | last) == $t.version)
+      )] | length > 0' <<< "$docs" >/dev/null; then
+      echo "$app: patch target $target matches no resource." >&2
+      bad=1
+    fi
+  done < <(jq -c '.kustomize.patches // [] | .[] | .target // empty' <<< "$src")
+  if jq -e '[.kustomize.patches // [] | .[] | .target // {} | keys[]
+      | select(IN("kind", "name", "namespace", "group", "version") | not)] | length > 0' <<< "$src" >/dev/null; then
+    echo "$app: a patch target uses a selector this script doesn't check. Teach $0 to check it." >&2
+    bad=1
+  fi
+
+  # The bases carry placeholders, *_FROM_ARGOCD and ACR_LOGIN_SERVER, that
+  # only the Application's images and patches fill in. One left over means
+  # an image or patch no longer lands where it should.
+  if grep -nE 'FROM_ARGOCD|ACR_LOGIN_SERVER' <<< "$out" >&2; then
+    echo "$app: the placeholders above are left after its kustomize block." >&2
+    bad=1
+  fi
+  [[ -z "$bad" ]] || return 1
+  printf '%s\n' "$out"
 }
 
 # 3b. A chart source, rendered as Argo CD renders it. Takes the

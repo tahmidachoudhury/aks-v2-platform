@@ -69,8 +69,10 @@ script:
 3. Builds each Application's sources from that render, the way Argo CD does.
 
 A source with a `kustomize` block is built after its images and patches are applied, so a base
-change that breaks an inline patch fails. An example is moving the worker's Service Bus trigger off
-index 0. Each chart is pulled at the version its Application pins and rendered with its `k8s/<name>`
+change that breaks an inline patch fails. A patch can break three ways: it errors, as when the
+worker's Service Bus trigger moves off index 0; its target matches no resource, which kustomize
+would skip in silence; or it leaves one of the bases' `*_FROM_ARGOCD` or `ACR_LOGIN_SERVER`
+placeholders in the output. Each chart is pulled at the version its Application pins and rendered with its `k8s/<name>`
 values file and `valuesObject`. A value the chart's schema refuses, or one that renders an invalid
 manifest, fails. traefik, cert-manager and the OpenTelemetry Collector refuse an unknown key. The
 other charts ignore one, as Argo CD would.
