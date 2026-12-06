@@ -138,10 +138,10 @@ func TestHandleReserve(t *testing.T) {
 	}
 }
 
-// Customers cannot reserve or release stock. Only internal callers, such as
-// the scheduler, and admins can.
+// Customers cannot reserve, release or fulfil stock. Only internal callers,
+// such as the scheduler, and admins can.
 func TestReserveAndReleaseNeedPrivilege(t *testing.T) {
-	handlers := map[string]http.HandlerFunc{"/reserve": handleReserve, "/release": handleRelease}
+	handlers := map[string]http.HandlerFunc{"/reserve": handleReserve, "/release": handleRelease, "/fulfil": handleFulfil}
 	for path, h := range handlers {
 		for _, role := range []string{"", "customer"} {
 			t.Run(path+" role="+role, func(t *testing.T) {
@@ -164,7 +164,7 @@ func TestReserveAndReleaseNeedPrivilege(t *testing.T) {
 // scheduler has already expired is not claimed, so its stock is not returned
 // twice.
 func TestHandleRelease(t *testing.T) {
-	claim := sqlText("UPDATE reservations SET status = 'released'")
+	claim := sqlText("UPDATE reservations SET status = $2")
 	release := sqlText("UPDATE products SET reserved = GREATEST(reserved - $1, 0)")
 	claimed := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"product_id", "quantity"}) }
 	tests := []struct {
@@ -181,7 +181,7 @@ func TestHandleRelease(t *testing.T) {
 			name: "releases each claimed reservation", method: http.MethodPost, body: `{"order_id":7}`, want: http.StatusOK, wantReleased: 2,
 			setup: func(mock sqlmock.Sqlmock) {
 				mock.ExpectBegin()
-				mock.ExpectQuery(claim + ".*" + sqlText("WHERE order_id = $1 AND status = 'active'") + ".*RETURNING product_id, quantity").WithArgs(7).
+				mock.ExpectQuery(claim+".*"+sqlText("WHERE order_id = $1 AND status = 'active'")+".*RETURNING product_id, quantity").WithArgs(7, "released").
 					WillReturnRows(claimed().AddRow("p1", 2).AddRow("p2", 1))
 				mock.ExpectExec(release).WithArgs(2, "p1").WillReturnResult(sqlmock.NewResult(0, 1))
 				mock.ExpectExec(release).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -194,7 +194,7 @@ func TestHandleRelease(t *testing.T) {
 			name: "already expired by the scheduler", method: http.MethodPost, body: `{"order_id":7}`, want: http.StatusOK, wantReleased: 0,
 			setup: func(mock sqlmock.Sqlmock) {
 				mock.ExpectBegin()
-				mock.ExpectQuery(claim).WithArgs(7).WillReturnRows(claimed())
+				mock.ExpectQuery(claim).WithArgs(7, "released").WillReturnRows(claimed())
 				mock.ExpectCommit()
 			},
 		},
@@ -202,7 +202,7 @@ func TestHandleRelease(t *testing.T) {
 			name: "claim fails", method: http.MethodPost, body: `{"order_id":7}`, want: http.StatusInternalServerError,
 			setup: func(mock sqlmock.Sqlmock) {
 				mock.ExpectBegin()
-				mock.ExpectQuery(claim).WithArgs(7).WillReturnError(errors.New("lock timeout"))
+				mock.ExpectQuery(claim).WithArgs(7, "released").WillReturnError(errors.New("lock timeout"))
 				mock.ExpectRollback()
 			},
 		},
@@ -210,7 +210,7 @@ func TestHandleRelease(t *testing.T) {
 			name: "stock update fails", method: http.MethodPost, body: `{"order_id":7}`, want: http.StatusInternalServerError,
 			setup: func(mock sqlmock.Sqlmock) {
 				mock.ExpectBegin()
-				mock.ExpectQuery(claim).WithArgs(7).WillReturnRows(claimed().AddRow("p1", 2))
+				mock.ExpectQuery(claim).WithArgs(7, "released").WillReturnRows(claimed().AddRow("p1", 2))
 				mock.ExpectExec(release).WillReturnError(errors.New("db down"))
 				mock.ExpectRollback()
 			},
@@ -219,7 +219,7 @@ func TestHandleRelease(t *testing.T) {
 			name: "commit fails", method: http.MethodPost, body: `{"order_id":7}`, want: http.StatusInternalServerError,
 			setup: func(mock sqlmock.Sqlmock) {
 				mock.ExpectBegin()
-				mock.ExpectQuery(claim).WithArgs(7).WillReturnRows(claimed())
+				mock.ExpectQuery(claim).WithArgs(7, "released").WillReturnRows(claimed())
 				mock.ExpectCommit().WillReturnError(errors.New("serialization failure"))
 			},
 		},
@@ -244,6 +244,73 @@ func TestHandleRelease(t *testing.T) {
 				json.NewDecoder(rec.Body).Decode(&got)
 				if got.Released != tt.wantReleased {
 					t.Errorf("released = %d, want %d", got.Released, tt.wantReleased)
+				}
+			}
+		})
+	}
+}
+
+// #134: /fulfil claims a shipped order's active reservations and takes their
+// quantity off both stock and reserved, in one transaction. A repeat call
+// claims nothing, so the stock comes off once.
+func TestHandleFulfil(t *testing.T) {
+	claim := sqlText("UPDATE reservations SET status = $2") + ".*" + sqlText("WHERE order_id = $1 AND status = 'active'")
+	deduct := sqlText("UPDATE products SET stock = stock - $1, reserved = GREATEST(reserved - $1, 0)")
+	claimed := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"product_id", "quantity"}) }
+	tests := []struct {
+		name          string
+		setup         func(mock sqlmock.Sqlmock)
+		want          int
+		wantFulfilled int
+	}{
+		{
+			name: "deducts each claimed reservation", want: http.StatusOK, wantFulfilled: 2,
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectQuery(claim).WithArgs(7, "fulfilled").WillReturnRows(claimed().AddRow("p1", 2).AddRow("p2", 1))
+				mock.ExpectExec(deduct).WithArgs(2, "p1").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec(deduct).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			},
+		},
+		{
+			// Already fulfilled by an earlier call: nothing is claimed and no
+			// stock update may run
+			name: "repeat call deducts nothing", want: http.StatusOK, wantFulfilled: 0,
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectQuery(claim).WithArgs(7, "fulfilled").WillReturnRows(claimed())
+				mock.ExpectCommit()
+			},
+		},
+		{
+			name: "stock update fails and rolls back the claim", want: http.StatusInternalServerError,
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectQuery(claim).WithArgs(7, "fulfilled").WillReturnRows(claimed().AddRow("p1", 2))
+				mock.ExpectExec(deduct).WithArgs(2, "p1").WillReturnError(errors.New("db down"))
+				mock.ExpectRollback()
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := mockDB(t)
+			tt.setup(mock)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/fulfil", strings.NewReader(`{"order_id":7}`))
+			req.Header.Set("X-User-Role", "service")
+			handleFulfil(rec, req)
+			if rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tt.want, rec.Body)
+			}
+			if tt.want == http.StatusOK {
+				var got struct {
+					Fulfilled *int `json:"fulfilled"`
+				}
+				json.NewDecoder(rec.Body).Decode(&got)
+				if got.Fulfilled == nil || *got.Fulfilled != tt.wantFulfilled {
+					t.Errorf("fulfilled = %v, want %d", got.Fulfilled, tt.wantFulfilled)
 				}
 			}
 		})
@@ -415,6 +482,7 @@ func TestRequireUser(t *testing.T) {
 		{"/release", "", http.StatusUnauthorized},
 		{"/low-stock", "", http.StatusUnauthorized},
 		{"/release", "scheduler", http.StatusOK},
+		{"/fulfil", "", http.StatusUnauthorized},
 	}
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	for _, tt := range tests {

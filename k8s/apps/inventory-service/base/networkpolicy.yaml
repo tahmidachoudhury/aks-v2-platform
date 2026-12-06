@@ -1,6 +1,7 @@
 # What this service may talk to. default-deny in k8s/namespaces blocks the
 # rest, and allow-dns there lets every pod reach CoreDNS.
-# In: api-gateway, and the scheduler, which releases expired stock here.
+# In: api-gateway, and the scheduler, which releases and fulfils
+# reservations here.
 # Out: Postgres.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

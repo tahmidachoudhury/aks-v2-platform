@@ -47,7 +47,7 @@ A missing or unknown role counts as `customer`. Every backend applies the same r
 - Customers see and change only their own data. Lists are filtered to the caller. A record that belongs to another customer returns 404, as if it were missing. Naming another customer in the request, as in `/balance/{customer_id}` or `/history?recipient=`, returns 403.
 - The only order status change a customer can make is cancelling their own order. Any other transition returns 403 unless the caller is `admin` or `service`.
 - `admin` and `service` see and change every customer's data.
-- Only `admin` and `service` can make these writes: inventory `/reserve` and `/release`, payment `/charge` and `/refund`, notification `/send` and shipping `POST /shipments`.
+- Only `admin` and `service` can make these writes: inventory `/reserve`, `/release` and `/fulfil`, payment `/charge` and `/refund`, notification `/send` and shipping `POST /shipments`.
 - Only `admin` can add products and read the dashboard.
 - Any signed-in user can read products, `/low-stock`, notification `/templates` and shipping `/track/{tracking_number}`.
 
@@ -239,7 +239,7 @@ Product catalogue and stock reservations.
 | **Language**  | Go 1.27, `lib/pq`                                                                                     |
 | **Port**      | `PORT`, default `8082`                                                                                |
 | **Health**    | `/livez` always 200. `/healthz` pings Postgres, 503 if it fails                                       |
-| **Called by** | api-gateway (proxies `/api/inventory`), scheduler (`POST /release`), worker (intends `POST /reserve` and `POST /release`, stubbed) |
+| **Called by** | api-gateway (proxies `/api/inventory`), scheduler (`POST /release` and `POST /fulfil`), worker (intends `POST /reserve` and `POST /release`, stubbed) |
 
 **Endpoints**
 
@@ -250,6 +250,7 @@ Product catalogue and stock reservations.
 | Any    | `/products/{id}`     | Get one product                                                                                    |
 | POST   | `/reserve`           | Reserve stock for an order in one transaction with row locks. Reservations expire after 15 minutes. Admin and service only |
 | POST   | `/release`           | Release an order's active reservations. It marks them `released` with a conditional UPDATE before returning their stock, so a reservation the scheduler expires at the same time is returned once. Admin and service only |
+| POST   | `/fulfil`            | Fulfil an order's active reservations once it has shipped (#134). It marks them `fulfilled` with the same conditional UPDATE, then takes each quantity off both `stock` and `reserved`, in one transaction. A repeat call claims nothing and changes no stock. Answers `{"order_id", "fulfilled": n}`. Admin and service only |
 | Any    | `/low-stock`         | Products with under 10 available                                                                   |
 | GET    | `/livez`, `/healthz` | Health                                                                                             |
 
@@ -268,8 +269,8 @@ Product catalogue and stock reservations.
 
 **Notes:**
 
-- Reservation expiry relies on scheduler's `expire_reservations` job. This service never expires reservations itself.
-- Only `admin` can create products. Only `admin` and `service` can reserve or release stock. See [Identity and roles](#identity-and-roles).
+- Reservation expiry and settling rely on scheduler's `expire_reservations` job. This service never expires reservations or deducts stock on its own: the scheduler calls `/fulfil` for shipped and delivered orders and `/release` for cancelled ones. A reservation's status is `active`, `released`, `expired` or `fulfilled`.
+- Only `admin` can create products. Only `admin` and `service` can reserve, release or fulfil stock. See [Identity and roles](#identity-and-roles).
 - Schema migrations run on every pod start.
 
 ### payment-service
@@ -464,20 +465,25 @@ Timed background jobs that work directly on other services' tables.
 | -------------- | -------- | ------- | ------ | ---------------------------------------------------------------------------- |
 | `DATABASE_URL` | Yes      | none    | Yes    | Exits on startup if unset. Compose points it at the shared `orders` database |
 | `HEALTH_PORT`  | No       | `8091`  | No     | Not set in compose                                                           |
-| `ORDER_SERVICE_URL`, `INVENTORY_SERVICE_URL` | Yes | none | No | For cancelling abandoned orders. Exits on startup if either is unset |
+| `ORDER_SERVICE_URL`, `INVENTORY_SERVICE_URL` | Yes | none | No | For cancelling abandoned orders and settling reservations. Exits on startup if either is unset |
 | `SHUTDOWN_TIMEOUT` | No | `20s` | No | How long SIGTERM waits for a running job. Exits on startup if it is not a Go duration. Not set in compose |
 
 **Data:** creates nothing and runs no migrations. UPDATEs `products` and `reservations` (expiry). DELETEs from `order_events`. Reads `orders`, `reservations` and `payments`.
 
 **Events:** none directly. Cancelling through order-service publishes `order.status_changed`.
 
-**Outbound calls:** order-service `PUT /status` and inventory-service `POST /release` for abandoned orders, sent with `X-User-Email: scheduler` and `X-User-Role: service`. Comments mention payment-service `/charge` for retries and notification-service for the digest, with no code.
+**Outbound calls:** order-service `PUT /status` and inventory-service `POST /release` for abandoned orders, and inventory-service `POST /fulfil` and `POST /release` to settle reservations, sent with `X-User-Email: scheduler` and `X-User-Role: service`. Comments mention payment-service `/charge` for retries and notification-service for the digest, with no code.
 
 **Notes:**
 
 - Each job runs once at startup and then on a ticker:
-  - `expire_reservations`, every minute: releases expired active reservations in `products` and `reservations`, one transaction per reservation. It first moves the reservation from `active` to `expired` with a conditional UPDATE, so overlapping runs return its stock once. A failed reservation is rolled back, logged and retried on the next run.
-  - `abandoned_carts`, every 5 minutes: cancels `pending` orders older than 30 minutes through order-service's `PUT /status`, then releases their stock through inventory-service's `POST /release`. If the cancel fails, the order stays `pending` and the next run retries it. If the release fails, `expire_reservations` frees the stock when the reservation expires.
+  - `expire_reservations`, every minute, settles and then expires reservations by their order's status (#134):
+    - Shipped or delivered: it calls inventory-service's `POST /fulfil`, which takes the quantity off `stock` and `reserved` once.
+    - Cancelled: it calls `POST /release`, which returns the stock.
+    - Confirmed or processing: the reservation is held. It never expires, so a paid order keeps its stock until it ships.
+    - Pending, or no order row, and past `expires_at`: it expires the reservation itself in `products` and `reservations`, one transaction per reservation. It moves the reservation from `active` to `expired` with a conditional UPDATE that checks the order is still pending, so overlapping runs return its stock once and an order confirmed meanwhile keeps it.
+    - A failed call or reservation is logged and retried on the next run. An order with no active reservation deducts nothing. The job keeps its old name, which its span and the runbooks use.
+  - `abandoned_carts`, every 5 minutes: cancels `pending` orders older than 30 minutes through order-service's `PUT /status`, then releases their stock through inventory-service's `POST /release`. If the cancel fails, the order stays `pending` and the next run retries it. If the release fails, `expire_reservations` releases the stock on its next run.
   - `retry_failed_payments`, every 15 minutes: counts failed payments from the last hour and logs the count. It retries nothing.
   - `daily_digest`, every hour: logs order and revenue counts.
   - `cleanup_old_events`, every 30 minutes: deletes `order_events` rows older than 90 days.

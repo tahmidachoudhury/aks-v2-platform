@@ -111,7 +111,7 @@ func main() {
 			runEvery(ctx, interval, name, fn)
 		}()
 	}
-	schedule(1*time.Minute, "expire_reservations", expireReservations)
+	schedule(1*time.Minute, "expire_reservations", reconcileReservations)
 	schedule(5*time.Minute, "abandoned_carts", detectAbandonedOrders)
 	schedule(15*time.Minute, "retry_failed_payments", retryFailedPayments)
 	schedule(1*time.Hour, "daily_digest", generateDigest)
@@ -189,11 +189,94 @@ func runEvery(ctx context.Context, interval time.Duration, name string, fn func(
 	}
 }
 
-// expireReservations releases inventory reservations that have expired
+// reconcileReservations is the expire_reservations job, which keeps the name
+// its span and the runbooks use. It settles the reservations of orders that
+// have moved on, then expires those of orders still pending (#134).
+func reconcileReservations(ctx context.Context) {
+	settleReservations(ctx)
+	if ctx.Err() == nil {
+		expireReservations(ctx)
+	}
+}
+
+// settleReservations ends the active reservations of shipped, delivered and
+// cancelled orders through inventory-service, which does the stock maths.
+// /fulfil takes a shipped or delivered order's quantity off stock and
+// reserved. /release returns a cancelled order's. Both claim only active
+// reservations, so a call that failed, or a run cut short, is repeated on the
+// next run and never settles a reservation twice. An order with no active
+// reservation is not listed, so it deducts nothing.
+func settleReservations(ctx context.Context) {
+	rows, err := db.QueryContext(ctx,
+		`SELECT DISTINCT r.order_id, o.status FROM reservations r
+		 JOIN orders o ON o.id = r.order_id
+		 WHERE r.status = 'active' AND o.status IN ('shipped', 'delivered', 'cancelled')
+		 ORDER BY r.order_id`,
+	)
+	if err != nil {
+		log.Printf("expire_reservations settle query error: %v", err)
+		return
+	}
+	type order struct {
+		id     int
+		status string
+	}
+	var orders []order
+	for rows.Next() {
+		var o order
+		if err := rows.Scan(&o.id, &o.status); err != nil {
+			rows.Close()
+			log.Printf("expire_reservations settle scan error: %v", err)
+			return
+		}
+		orders = append(orders, o)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		log.Printf("expire_reservations settle query error: %v", err)
+		return
+	}
+
+	fulfilled, released := 0, 0
+	for i, o := range orders {
+		if ctx.Err() != nil {
+			log.Printf("expire_reservations: shutting down, %d orders left to settle on the next run", len(orders)-i)
+			break
+		}
+		path := "/fulfil"
+		if o.status == "cancelled" {
+			path = "/release"
+		}
+		code, err := callService(ctx, http.MethodPost, services["inventory"]+path,
+			map[string]interface{}{"order_id": o.id})
+		if err != nil || code != http.StatusOK {
+			log.Printf("expire_reservations: %s for %s order #%d failed (status %d): %v", path, o.status, o.id, code, err)
+			continue
+		}
+		if path == "/fulfil" {
+			fulfilled++
+		} else {
+			released++
+		}
+	}
+
+	if fulfilled+released > 0 {
+		log.Printf("Settled reservations: %d orders fulfilled, %d released", fulfilled, released)
+	}
+}
+
+// orderLeftPending is true for a reservation whose order has left pending.
+// Such a reservation never expires: a confirmed or processing order holds its
+// stock until it ships, and settleReservations ends the rest. A reservation
+// with no order row still expires.
+const orderLeftPending = `EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id AND orders.status <> 'pending')`
+
+// expireReservations releases the expired reservations of orders still
+// pending, or with no order row
 func expireReservations(ctx context.Context) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT id FROM reservations
-		 WHERE status = 'active' AND expires_at < NOW()`,
+		 WHERE status = 'active' AND expires_at < NOW() AND NOT `+orderLeftPending,
 	)
 	if err != nil {
 		log.Printf("expire_reservations query error: %v", err)
@@ -239,8 +322,10 @@ func expireReservations(ctx context.Context) {
 // expireReservation marks one reservation expired and returns its stock, in
 // one transaction. The UPDATE claims the reservation only while it is still
 // active, so when two runs overlap, or inventory-service releases it first,
-// the stock is returned once. It reports whether this call returned it.
-// A cancelled ctx rolls the transaction back, leaving the reservation active.
+// the stock is returned once. It checks the order again, so an order
+// confirmed since the job listed it keeps its stock. It reports whether this
+// call returned it. A cancelled ctx rolls the transaction back, leaving the
+// reservation active.
 func expireReservation(ctx context.Context, id int) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -252,7 +337,7 @@ func expireReservation(ctx context.Context, id int) (bool, error) {
 	var quantity int
 	err = tx.QueryRow(
 		`UPDATE reservations SET status = 'expired'
-		 WHERE id = $1 AND status = 'active'
+		 WHERE id = $1 AND status = 'active' AND NOT `+orderLeftPending+`
 		 RETURNING product_id, quantity`,
 		id,
 	).Scan(&productID, &quantity)
@@ -317,7 +402,7 @@ func detectAbandonedOrders(ctx context.Context) {
 		}
 
 		// Release the reserved stock. If this fails, expire_reservations
-		// releases it once the reservation expires.
+		// releases it on its next run, as for any cancelled order.
 		code, err = callService(ctx, http.MethodPost, services["inventory"]+"/release",
 			map[string]interface{}{"order_id": id})
 		if err != nil || code != http.StatusOK {

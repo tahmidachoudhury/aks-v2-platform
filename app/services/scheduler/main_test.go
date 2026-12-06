@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -419,7 +420,7 @@ func TestRunEveryFinishesRunningJob(t *testing.T) {
 // left running when main closes it.
 func TestJobsStopWhenCancelled(t *testing.T) {
 	jobs := map[string]func(context.Context){
-		"expire_reservations":   expireReservations,
+		"expire_reservations":   reconcileReservations,
 		"abandoned_carts":       detectAbandonedOrders,
 		"retry_failed_payments": retryFailedPayments,
 		"daily_digest":          generateDigest,
@@ -637,6 +638,144 @@ func TestExpireReservationsQueryErrors(t *testing.T) {
 			tt.rows(mock)
 			// Nothing else may run: sqlmock fails any statement not expected
 			expireReservations(context.Background())
+		})
+	}
+}
+
+// #134: a reservation whose order has left pending is held. Neither the list
+// of expired reservations nor the claim of one may take it, so an order
+// confirmed between the two keeps its stock too.
+func TestExpireReservationsHoldsOrdersPastPending(t *testing.T) {
+	held := sqlText("AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id AND orders.status <> 'pending')")
+	mock := mockDB(t)
+	mock.ExpectQuery(sqlText("SELECT id FROM reservations WHERE status = 'active' AND expires_at < NOW() ") + held).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1).AddRow(2))
+	mock.ExpectBegin()
+	mock.ExpectQuery(sqlText("UPDATE reservations SET status = 'expired' WHERE id = $1 AND status = 'active' ") + held).WithArgs(1).
+		WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}).AddRow("p1", 2))
+	mock.ExpectExec(sqlText("UPDATE products SET reserved = GREATEST(reserved - $1, 0)")).WithArgs(2, "p1").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	// Order 2 was confirmed after the list: the claim takes nothing
+	mock.ExpectBegin()
+	mock.ExpectQuery(sqlText("UPDATE reservations SET status = 'expired'") + ".*" + held).WithArgs(2).
+		WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}))
+	mock.ExpectRollback()
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+
+	expireReservations(context.Background())
+
+	if !strings.Contains(logs.String(), "Expired 1 reservations") {
+		t.Errorf("logs = %q, want 1 expired", logs.String())
+	}
+}
+
+// #134: each run settles the active reservations of orders that have moved
+// on. A shipped or delivered order's go to inventory's /fulfil and a
+// cancelled order's to /release, as the scheduler with role service. A call
+// that fails is logged and left for the next run.
+func TestSettleReservations(t *testing.T) {
+	settle := sqlText("SELECT DISTINCT r.order_id, o.status FROM reservations r JOIN orders o ON o.id = r.order_id") +
+		".*" + sqlText("WHERE r.status = 'active' AND o.status IN ('shipped', 'delivered', 'cancelled')")
+	tests := []struct {
+		name     string
+		orders   [][2]interface{} // order id, status
+		failFor  int              // order whose inventory call answers 500
+		want     []string         // inventory calls, as "path order"
+		wantLogs string
+	}{
+		{
+			name:     "fulfils shipped and delivered, releases cancelled",
+			orders:   [][2]interface{}{{1, "shipped"}, {2, "delivered"}, {3, "cancelled"}},
+			want:     []string{"/fulfil 1", "/fulfil 2", "/release 3"},
+			wantLogs: "Settled reservations: 2 orders fulfilled, 1 released",
+		},
+		{
+			name:     "a failed call is logged and the rest go on",
+			orders:   [][2]interface{}{{1, "shipped"}, {2, "delivered"}},
+			failFor:  1,
+			want:     []string{"/fulfil 1", "/fulfil 2"},
+			wantLogs: "/fulfil for shipped order #1 failed (status 500)",
+		},
+		{name: "nothing to settle", want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := mockDB(t)
+			rows := sqlmock.NewRows([]string{"order_id", "status"})
+			for _, o := range tt.orders {
+				rows.AddRow(o[0], o[1])
+			}
+			mock.ExpectQuery(settle).WillReturnRows(rows)
+			calls := fakeBackends(t, func(service string, orderID int) int {
+				if orderID == tt.failFor {
+					return http.StatusInternalServerError
+				}
+				return http.StatusOK
+			})
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(io.Discard) })
+
+			settleReservations(context.Background())
+
+			var got []string
+			for _, c := range calls() {
+				if c.Service != "inventory" || c.Method != http.MethodPost || c.User != "scheduler" {
+					t.Errorf("call %+v, want a POST to inventory as the scheduler", c)
+				}
+				got = append(got, fmt.Sprintf("%s %v", c.Path, c.Body["order_id"]))
+			}
+			if strings.Join(got, ",") != strings.Join(tt.want, ",") {
+				t.Errorf("inventory calls = %v, want %v", got, tt.want)
+			}
+			if !strings.Contains(logs.String(), tt.wantLogs) {
+				t.Errorf("logs = %q, want %q", logs.String(), tt.wantLogs)
+			}
+		})
+	}
+}
+
+// #134: the expire_reservations job settles first, then expires.
+func TestReconcileReservations(t *testing.T) {
+	mock := mockDB(t)
+	mock.ExpectQuery(sqlText("SELECT DISTINCT r.order_id, o.status FROM reservations r")).
+		WillReturnRows(sqlmock.NewRows([]string{"order_id", "status"}))
+	mock.ExpectQuery(sqlText("SELECT id FROM reservations")).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	fakeBackends(t, func(string, int) int { return http.StatusOK })
+
+	reconcileReservations(context.Background())
+}
+
+func TestSettleReservationsQueryErrors(t *testing.T) {
+	settle := sqlText("SELECT DISTINCT r.order_id, o.status FROM reservations r")
+	tests := []struct {
+		name string
+		rows func(mock sqlmock.Sqlmock)
+	}{
+		{"query fails", func(mock sqlmock.Sqlmock) {
+			mock.ExpectQuery(settle).WillReturnError(errors.New("db down"))
+		}},
+		{"scan fails", func(mock sqlmock.Sqlmock) {
+			mock.ExpectQuery(settle).WillReturnRows(sqlmock.NewRows([]string{"order_id", "status"}).AddRow("not-a-number", "shipped"))
+		}},
+		{"row error", func(mock sqlmock.Sqlmock) {
+			mock.ExpectQuery(settle).WillReturnRows(
+				sqlmock.NewRows([]string{"order_id", "status"}).AddRow(1, "shipped").RowError(0, errors.New("connection reset")))
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := mockDB(t)
+			tt.rows(mock)
+			calls := fakeBackends(t, func(string, int) int { return http.StatusOK })
+			settleReservations(context.Background())
+			if n := len(calls()); n != 0 {
+				t.Errorf("made %d inventory calls, want none", n)
+			}
 		})
 	}
 }
