@@ -12,7 +12,7 @@ Filled by P4-07 (#54).
 | `namespace-data.yaml` | `Namespace` | `data` | Postgres and Redis |
 | `namespace-platform.yaml` | `Namespace` | `platform` | Traefik, cert-manager, ExternalDNS, External Secrets, Reloader, KEDA and the OpenTelemetry Collector |
 | `quota-<namespace>.yaml` | `ResourceQuota`, `LimitRange` | The namespace's name | Caps the namespace and gives containers default requests |
-| `networkpolicy-<namespace>.yaml` | `NetworkPolicy` | `default-deny`, `allow-dns`, and `allow-otel-collector` in `apps` | `apps` and `data` only. Blocks all traffic in and out, then lets every pod reach CoreDNS, and the nine services reach the collector |
+| `networkpolicy-<namespace>.yaml` | `NetworkPolicy` | `default-deny`, `allow-dns`, `allow-otel-collector` in `apps`, and in `platform` `allow-https-egress` and one policy per component | Blocks all traffic in and out, then lets every pod reach CoreDNS, the nine services reach the collector, and each `platform` component make its own calls |
 
 ## Who owns the namespaces
 
@@ -65,11 +65,37 @@ Pods that break `restricted` fail with `violates PodSecurity "restricted:latest"
 
 ## NetworkPolicies
 
-`apps` and `data` start from default deny, added by P6-08 (#69). `default-deny` selects every pod and lists both directions with no rules, so nothing gets in or out. `allow-dns` lets every pod reach CoreDNS (`k8s-app: kube-dns` in `kube-system`) on 53, UDP and TCP. `allow-otel-collector`, in `apps` only, lets the nine services (`app.kubernetes.io/part-of: order-fulfilment`) send OTLP to the collector in `platform` on 4317 and 4318. Like `allow-dns`, it is the same rule for every pod it covers, so it lives here once ([otel-collector](../otel-collector/README.md#networkpolicies)). Every other path is an allow rule next to the workload that needs it: each service's base in [apps](../apps/README.md#networkpolicies), Postgres and Redis in [data](../data/README.md#networkpolicies), the snapshot CronJob in [backup](../backup/README.md) and the migration Job in [migrations](../migrations/README.md).
-
-`platform` has no policy yet, so its components talk freely. That is a follow-up. The collector relies on it for its egress to the kubelets, the API server, `data` and New Relic.
+All three namespaces start from default deny: `apps` and `data` since P6-08 (#69), `platform` since #177. `default-deny` selects every pod and lists both directions with no rules, so nothing gets in or out. `allow-dns` lets every pod reach CoreDNS (`k8s-app: kube-dns` in `kube-system`) on 53, UDP and TCP. `allow-otel-collector`, in `apps` only, lets the nine services (`app.kubernetes.io/part-of: order-fulfilment`) send OTLP to the collector in `platform` on 4317 and 4318. Like `allow-dns`, it is the same rule for every pod it covers, so it lives here once ([otel-collector](../otel-collector/README.md#networkpolicies)). Every other path is an allow rule next to the workload that needs it: each service's base in [apps](../apps/README.md#networkpolicies), Postgres and Redis in [data](../data/README.md#networkpolicies), the snapshot CronJob in [backup](../backup/README.md) and the migration Job in [migrations](../migrations/README.md).
 
 They live here, not with the workloads, because they belong to the namespace: Argo CD applies them with the namespaces, before anything runs in them. Cilium enforces them.
+
+### platform
+
+`platform` runs third-party charts that render no policies of their own, so every rule for it is here, in `networkpolicy-platform.yaml`. They arrive with the namespace, before any chart, so no component ever runs without them. Beside `default-deny` and `allow-dns`, `allow-https-egress` lets every pod out on 443 to any address. Each component watches the API server, and on AKS the `kubernetes` Service forwards to the control plane's public address, which a standard NetworkPolicy can't name. [backup](../backup/README.md) makes the same trade. The same port carries each component's Azure and internet calls. The other policies add one rule per flow:
+
+| Component | Direction | Peer | Port | Why |
+| --- | --- | --- | --- | --- |
+| Every pod | Out | CoreDNS in `kube-system` | 53, UDP and TCP | Names (`allow-dns`) |
+| Every pod | Out | Any address | 443 | The API server. Entra ID, for workload identity tokens. Key Vault through its private endpoint (External Secrets), Service Bus (KEDA), Azure DNS (ExternalDNS) and Azure Monitor (the cluster collector) through Resource Manager, Let's Encrypt (cert-manager) and New Relic (both collectors). `allow-https-egress` |
+| Traefik | In | Any address | 8000, 8443 | Internet clients through the load balancer, which keeps their own address, and cert-manager's HTTP-01 self-check |
+| Traefik | Out | `api-gateway` in `apps` | 8080 | The Ingress's backend |
+| Traefik | Out | HTTP-01 solver pods in `apps` | 8089 | Let's Encrypt's challenge, while one is open |
+| cert-manager controller | Out | Traefik, then any address | 8000, then 80 | The HTTP-01 self-check against the public host. Inside the cluster Cilium sends the load balancer's address to a Traefik pod. Port 80 covers a request that leaves the cluster |
+| cert-manager and External Secrets webhooks | In | The konnectivity agents in `kube-system` | 10250 | The API server's admission calls |
+| KEDA metrics server | In | The konnectivity agents | 6443 | The API server's `external.metrics.k8s.io` calls, for the worker's HPA |
+| KEDA metrics server | Out | KEDA operator | 9666 | Each scaler's value, over gRPC |
+| KEDA operator | In | KEDA metrics server | 9666 | The same call |
+| Cluster collector, `otel-cluster` | In | The nine services in `apps` | 4317, 4318 | OTLP, the peer of `allow-otel-collector` |
+| Cluster collector | Out | Postgres and Redis in `data` | 5432, 6379 | Their metrics |
+| Agent collectors, `otel-agent` | Out | Any address | 10250 | Their own node's kubelet |
+
+ExternalDNS, Reloader, the External Secrets controller and cert-controller, and cert-manager's cainjector need only the shared rules. Nothing else gets in. The metrics ports (Traefik 9100, cert-manager 9402, External Secrets and KEDA 8080, Reloader 9090, ExternalDNS 7979) are closed, since nothing in the cluster scrapes them. The Traefik dashboard on 8080 is reached with `kubectl port-forward`, which doesn't cross the pod network.
+
+Three details of AKS and Cilium shape the rules:
+
+- Cilium never matches a pod or node address against an `ipBlock`. So the kubelets and the internet's clients are ports with no peer, not CIDRs.
+- The kubelet's probes come from the node, which Cilium always lets in, so no probe port is listed.
+- The API server reaches webhooks and APIServices through the konnectivity agents, which are ordinary pods in `kube-system` (`app: konnectivity-agent`), so they can be named as the peer.
 
 ## Quotas
 

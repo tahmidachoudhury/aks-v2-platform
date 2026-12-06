@@ -126,10 +126,13 @@ Reading `/pods` needs `get` on `nodes/pods`, added through `clusterRole.rules`. 
 | `allow-otel-collector` | `apps` | The nine services (`app.kubernetes.io/part-of: order-fulfilment`) out to `otel-cluster` on 4317 and 4318 |
 | `postgres` | `data` | `otel-cluster` in to Postgres on 5432, beside the services and the migration Job |
 | `redis` | `data` | `otel-cluster` in to Redis on 6379, beside api-gateway |
+| `otel-cluster` | `platform` | The nine services in on 4317 and 4318, and the collector out to Postgres on 5432 and Redis on 6379 |
+| `otel-agent` | `platform` | Each agent out to its node's kubelet on 10250 |
+| `allow-https-egress` | `platform` | Every pod out on 443: the API server, New Relic, Azure Resource Manager and Entra ID |
 
 `allow-otel-collector` is one policy in [namespaces](../namespaces/README.md#networkpolicies), beside `allow-dns`. The `part-of` label picks exactly the nine services: the migration Job and the HTTP-01 solver don't carry it. The peers pick the collector by `app.kubernetes.io/name: opentelemetry-collector` and `app.kubernetes.io/instance: otel-cluster`, so the agents get no access.
 
-`platform` has no default deny, so the collector needs no policy of its own. Default deny in `platform` is still a follow-up ([namespaces](../namespaces/README.md#networkpolicies)). It will need egress for the collector to the API server, every node on 10250, `data` on 5432 and 6379, and New Relic, Azure Resource Manager and Entra ID on 443.
+`platform` starts from default deny, and its policies live in [namespaces](../namespaces/README.md#platform) with the rest of the namespace's. The agent's kubelet rule is a port with no peer, since Cilium can't match a node's address.
 
 ## Pod Security
 

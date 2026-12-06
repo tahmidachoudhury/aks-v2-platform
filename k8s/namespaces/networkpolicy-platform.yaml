@@ -1,0 +1,276 @@
+# Default deny for platform, in and out, then one allow per real flow. They
+# all live here, not with the charts: the charts render no policies of their
+# own, and Argo CD applies these with the namespace, before any component
+# starts. The flow table is in README.md. Cilium enforces standard
+# NetworkPolicy on this cluster (network_policy = "cilium", infra/modules/aks).
+#
+# Two Cilium rules shape what follows. A peer given as ipBlock never matches
+# a pod or node address, so anything that must reach a node, or be reached
+# from outside the cluster, is a port with no peer. And the kubelet's
+# probes come from the node, which Cilium always lets in, so no probe port
+# is listed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: platform
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Every pod may ask CoreDNS for names, as in apps and data.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: platform
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Every component here is a controller that watches the API server. On AKS
+# the kubernetes Service forwards to the control plane's public address on
+# 443, which a standard NetworkPolicy can't name, so this allows 443 to any
+# address, as for the snapshot CronJob (k8s/backup). The same port carries
+# each component's Azure and internet calls: Entra ID for workload identity
+# tokens, Key Vault through its private endpoint, Service Bus, Azure DNS and
+# Azure Monitor through Resource Manager, Let's Encrypt, and New Relic.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-https-egress
+  namespace: platform
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 443
+---
+# Traefik takes the internet's requests from the load balancer.
+# externalTrafficPolicy Local keeps the client's address, so they arrive from
+# outside the cluster and can't be named. cert-manager's HTTP-01 self-check
+# comes in on 8000 too. Out, Traefik reaches the backends its Ingresses name,
+# pod to pod: api-gateway, and cert-manager's HTTP-01 solver while a
+# challenge is open. Their own policies in apps let Traefik in.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: traefik
+  namespace: platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: traefik
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8000
+        - protocol: TCP
+          port: 8443
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apps
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: api-gateway
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apps
+          podSelector:
+            matchLabels:
+              acme.cert-manager.io/http01-solver: "true"
+      ports:
+        - protocol: TCP
+          port: 8089
+---
+# Before it asks Let's Encrypt to validate, cert-manager fetches its own
+# HTTP-01 token from the public host. Inside the cluster Cilium sends the
+# load balancer's address straight to a Traefik pod on 8000. Port 80 to any
+# address covers the request if it leaves the cluster instead.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cert-manager
+  namespace: platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cert-manager
+      app.kubernetes.io/component: controller
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8000
+    - ports:
+        - protocol: TCP
+          port: 80
+---
+# The API server calls the admission webhooks and the external metrics
+# APIService through the konnectivity agents in kube-system, so those pods
+# are the only peers that may reach them. Each pod listens on its own port,
+# so the list grants nothing more: 10250 for the cert-manager and External
+# Secrets webhooks, 6443 for KEDA's metrics server. The cert-manager chart
+# labels its webhook app.kubernetes.io/name: webhook.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-server-calls
+  namespace: platform
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - webhook
+          - external-secrets-webhook
+          - keda-operator-metrics-apiserver
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app: konnectivity-agent
+      ports:
+        - protocol: TCP
+          port: 10250
+        - protocol: TCP
+          port: 6443
+---
+# KEDA's metrics server asks the operator for each scaler's value over gRPC.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: keda
+  namespace: platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: keda
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: keda-operator-metrics-apiserver
+      ports:
+        - protocol: TCP
+          port: 9666
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: keda-operator
+      ports:
+        - protocol: TCP
+          port: 9666
+---
+# The cluster collector takes OTLP from the nine services, the peer of
+# allow-otel-collector in apps, and reads Postgres and Redis metrics in
+# data, whose own policies let it in.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: otel-cluster
+  namespace: platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: opentelemetry-collector
+      app.kubernetes.io/instance: otel-cluster
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apps
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: order-fulfilment
+      ports:
+        - protocol: TCP
+          port: 4317
+        - protocol: TCP
+          port: 4318
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: data
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: data
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+---
+# Each agent reads its own node's kubelet on 10250, at the node's address.
+# A node can't be named, so this is the port alone.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: otel-agent
+  namespace: platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: opentelemetry-collector
+      app.kubernetes.io/instance: otel-agent
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - protocol: TCP
+          port: 10250

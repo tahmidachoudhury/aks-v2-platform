@@ -876,3 +876,50 @@ firewall. He sent one message with the body `not json` from the portal's Service
 
 - The test notification went through New Relic's API (`aiNotificationsTestChannelById`), not the
   Destinations page.
+
+## #177: Default deny in platform blocks what it should and nothing else
+
+Status: Passed on 6 December 2026, except the HTTP-01 path (Deviations). Card
+[#177](https://github.com/tahmidachoudhury/aks-v2-platform/issues/177), with the policies in
+[namespaces](../k8s/namespaces/README.md#platform).
+
+### What was run
+
+The branch's `networkpolicy-platform.yaml` was applied by hand with `kubectl apply -f` and removed
+the same way, so Argo CD applies it from Git on merge. Argo CD leaves untracked resources alone, so
+nothing reverted it in between. A busybox pod in `apps`, with a temporary allow-all egress policy so
+only `platform`'s side decided, probed 13 targets before and after.
+
+| Time (UTC) | What happened |
+| --- | --- |
+| 09:48 | Prechecks: 24 Applications Synced and Healthy, 15 ExternalSecrets Ready, `healthz` 200, KEDA's metric served |
+| 09:54:14 | Policies applied |
+| 09:55 to 10:10 | Probe, certificate, ExternalSecrets, webhook dry runs, KEDA under `make loadtest DURATION=3m RATE=30`, logs, then a soak |
+| 10:10:12 | Policies removed, collector counters read |
+
+### Result
+
+- Probe: all 13 targets open before. After, only Traefik's Service on 443 and 80. Both webhooks,
+  KEDA's operator and metrics server, ExternalDNS, Reloader, cert-manager's metrics, Traefik's
+  metrics and dashboard ports, and the collector's OTLP ports were closed.
+- Deleting `api-gateway-tls` got a Ready Certificate and a new Secret from Let's Encrypt staging in
+  9 s.
+- All 15 ExternalSecrets force-synced and stayed Ready.
+- The External Secrets webhook (a CREATE dry run) and the cert-manager webhook (an UPDATE dry run)
+  both answered.
+- KEDA's metric rose from 0 to 3 under the load test and back, and the HPA read 3/5 at peak. k6
+  ran three pods with 0 failed of 10,984 requests each.
+- Collector counters from before the apply to after the removal: every refused and scraper-errored
+  series stayed 0, no send-failed series appeared, and spans accepted rose from 804 to 68,360. Both
+  collector pods kept 0 restarts.
+- No network errors in any `platform` component's log, and 24 of 24 Applications stayed Healthy.
+
+### Deviations
+
+- Let's Encrypt staging reused the host's existing authorization, so the Order went valid with no
+  Challenge. The HTTP-01 path, Traefik to the solver and cert-manager's self-check, wasn't
+  exercised.
+- The worker stayed at one replica: the queue never passed 5 messages a replica, so KEDA's
+  scale-out wasn't seen, only the metric it scales on.
+- The collectors serve their own metrics on the pod IP, not localhost, so port-forward couldn't
+  read them. The probe read them before the apply and after the removal instead.
