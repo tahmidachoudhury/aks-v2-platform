@@ -926,8 +926,9 @@ only `platform`'s side decided, probed 13 targets before and after.
 
 ## #179: A drifted general node moves to the new spec by hand
 
-Status: TODO. Card [#179](https://github.com/tahmidachoudhury/aks-v2-platform/issues/179), the
-manual path in [apps](../k8s/apps/README.md#disruption-and-spread). No quota raise.
+Status: Passed on 6 December 2026. Card
+[#179](https://github.com/tahmidachoudhury/aks-v2-platform/issues/179), the manual path in
+[apps](../k8s/apps/README.md#disruption-and-spread). No quota raise.
 
 ### What was run
 
@@ -936,19 +937,48 @@ both `general` NodeClaims turned Drifted. A second disruption budget, `nodes: "0
 kept NAP's own drift attempts out of the way, and `argocd.argoproj.io/skip-reconcile` on the
 `node-pools` Application kept Argo CD from undoing either. The node holding only the five's second
 replicas was cordoned and its NodeClaim deleted. Then the annotation came off and the replacement
-went through the same steps, so the drill ended with no drifted node.
+went through the same steps, so the drill ended with no drifted node. An earlier run drifted the
+nodes without the budget, to watch NAP's own attempt.
 
 | Time (UTC) | What happened |
 | --- | --- |
-| TODO | TODO |
+| 10:12 to 10:21 | First run, no budget: NAP's own drift launched a third `general` node again and again, and each launch failed with `insufficient capacity, regional on-demand vCPU quota`. Aborted before any node moved |
+| 11:13:29 | `skip-reconcile` on `node-pools` |
+| 11:13:31 | The budget, then the annotation. Both `general` NodeClaims read Drifted within 75 s, with no third claim, and both patches held for 3 minutes |
+| 11:17:02 | Round 1: `general-hjrl9` cordoned and its NodeClaim deleted. The five's pods on it went `Pending` |
+| 11:17:25 | A first replacement, `general-twdfl`, failed on the regional vCPU quota while the old VM was still going |
+| 11:17:30 | The quota read 8 of 10: the old VM was gone |
+| 11:18:09 | `general-7zxw5` launched, in uksouth-1, on the drill's NodePool hash and not Drifted |
+| 11:19:36 | `general-7zxw5` Ready |
+| 11:21:43 | All five back at two Ready pods |
+| 11:24:05 | Undo: the annotations removed. The NodePool's hash was back to its value before the drill, and only `general-7zxw5` read Drifted |
+| 11:25:14 | Round 2: `general-7zxw5` cordoned and its NodeClaim deleted. A first replacement, `general-gwm92`, failed on quota the same way |
+| 11:26:06 | `general-fdrzp` launched, in uksouth-1, on the hash from before the drill |
+| 11:27:36 | `general-fdrzp` Ready |
+| 11:28:36 | All five back at two Ready pods |
+| 11:29:53 | Restore: the budget back to `nodes: "1"` alone, `skip-reconcile` removed, a hard refresh. `kustomize build k8s/node-pools` against the cluster with `kubectl diff` printed nothing, and `node-pools` and the other 23 Applications were Synced and Healthy |
 
 ### Result
 
-- TODO: drifted NodeClaim to replacement node Ready, both rounds.
-- TODO: the lowest Ready count any of the five reached, from the watch log.
-- TODO: NAP's own drift attempt before the budget went on, and its quota error if it failed.
-- TODO: the new NodeClaim's `karpenter.sh/nodepool-hash` against the NodePool's.
+- The NodeClaim delete got a Ready replacement node in about 2 min 34 s in round 1 and 2 min 22 s in
+  round 2, read every 22 s. The five were back at two Ready pods 4 min 41 s and 3 min 22 s after
+  each delete.
+- The lowest Ready count any of the five reached was 1, in 132 reads every 5 s from 11:13:21 to
+  11:30:24. No service ever had no Ready pod.
+- The public host answered 200 to 199 of 200 checks every 5 s. One at 11:27:22, in round 2, timed
+  out at 4 s between two 200s, while every service kept a Ready pod.
+- NAP's own drift failed on quota, as the source predicted: with 10 of 10 regional standard vCPUs
+  in use, it can't replace a `general` node by itself. Each round's first manual replacement failed
+  the same way, because NAP launched before Azure had released the old VM's vCPUs. The next launch
+  seconds later succeeded.
+- Round 1's node came up on the drill's NodePool hash and round 2's on the original one. The drill
+  ended with no Drifted NodeClaim and the NodePool matching Git.
 
 ### Deviations
 
-- TODO
+- The first run was aborted at 10:21. Its watch log shows api-gateway at 0 Ready at 10:13:24, but
+  that was this Mac losing the network: the health check, the AKS API and Azure Resource Manager all
+  failed from 10:13:27 to 10:16:20. The cluster was fine. Its event watch kept only three of NAP's
+  attempts, `general-45qrp`, `general-vfphc` and `general-bldnv`, all with the same quota error.
+- Both replacements landed in uksouth-1, while the drilled node had been in uksouth-3. The zone
+  spread is a preference, so the five stayed on two nodes in two zones.
