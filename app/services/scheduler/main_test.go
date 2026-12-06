@@ -118,12 +118,12 @@ func sqlText(s string) string { return regexp.QuoteMeta(s) }
 
 // The expiry SQL. A reservation expires when its order row does not exist or,
 // as the backstop for abandoned_carts, when its order is still pending 2 hours
-// after it was created. Any other order keeps its reservation until
-// settleReservations ends it (#134). The list also says which of the two each
-// reservation is.
+// after it was created or has no created_at. Any other order keeps its
+// reservation until settleReservations ends it (#134). The list also says
+// which of the two each reservation is.
 const (
 	orderMissingSQL = "NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id)"
-	expirableSQL    = "(" + orderMissingSQL + " OR EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id AND orders.status = 'pending' AND orders.created_at < NOW() - INTERVAL '120 minutes'))"
+	expirableSQL    = "(" + orderMissingSQL + " OR EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id AND orders.status = 'pending' AND (orders.created_at < NOW() - INTERVAL '120 minutes' OR orders.created_at IS NULL)))"
 )
 
 var (

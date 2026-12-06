@@ -289,12 +289,14 @@ const orderMissing = `NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = reserva
 
 // expirable is true for the reservations expireReservations ends: those whose
 // order row is missing and, as the backstop for abandoned_carts, those whose
-// order is still pending stalePendingAfter after it was created. Every other
-// reservation is held until its order ships, is delivered or is cancelled,
-// and settleReservations ends it.
+// order is still pending stalePendingAfter after it was created. A pending
+// order with no created_at counts too: abandoned_carts never cancels it, so
+// nothing else would end its reservation. Every other reservation is held
+// until its order ships, is delivered or is cancelled, and
+// settleReservations ends it.
 var expirable = fmt.Sprintf(`(%s OR EXISTS (SELECT 1 FROM orders
 	WHERE orders.id = reservations.order_id AND orders.status = 'pending'
-	AND orders.created_at < NOW() - INTERVAL '%d minutes'))`,
+	AND (orders.created_at < NOW() - INTERVAL '%d minutes' OR orders.created_at IS NULL)))`,
 	orderMissing, int(stalePendingAfter/time.Minute))
 
 // expireReservations releases the expired reservations that are expirable. It
