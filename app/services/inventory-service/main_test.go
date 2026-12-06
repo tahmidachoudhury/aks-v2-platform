@@ -60,6 +60,12 @@ func TestHandleReserve(t *testing.T) {
 	}{
 		{name: "wrong method", method: http.MethodGet, want: http.StatusMethodNotAllowed},
 		{name: "invalid json", method: http.MethodPost, body: `{`, want: http.StatusBadRequest},
+		// #134: refused before any lock, so no SQL is expected. A negative
+		// quantity would raise stock once /fulfil deducts it
+		{name: "zero quantity", method: http.MethodPost, want: http.StatusBadRequest,
+			body: `{"order_id":7,"items":[{"product_id":"p1","quantity":0}]}`},
+		{name: "negative quantity after a valid item", method: http.MethodPost, want: http.StatusBadRequest,
+			body: `{"order_id":7,"items":[{"product_id":"p1","quantity":2},{"product_id":"p2","quantity":-3}]}`},
 		{
 			name: "reserves every item", method: http.MethodPost, body: twoItems, want: http.StatusCreated,
 			setup: func(mock sqlmock.Sqlmock) {

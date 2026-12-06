@@ -277,6 +277,14 @@ func handleReserve(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
+	// A zero quantity reserves nothing, and a negative one would raise stock
+	// once /fulfil deducts it (#134), so either is refused before any lock
+	for _, item := range req.Items {
+		if item.Quantity <= 0 {
+			httpError(w, fmt.Sprintf("invalid quantity for %s: %d, must be at least 1", item.ProductID, item.Quantity), http.StatusBadRequest)
+			return
+		}
+	}
 
 	tx, err := db.Begin()
 	if err != nil {
