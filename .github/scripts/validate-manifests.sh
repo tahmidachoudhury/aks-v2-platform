@@ -23,12 +23,15 @@
 #      Helm rejects a key a chart doesn't know only when the chart's
 #      values.schema.json closes its top level with additionalProperties:
 #      false. For any other chart, each top-level key in our values files and
-#      valuesObject must be a top-level key in the chart's own values.yaml.
-#      Only top-level keys are compared: a misspelt nested key still passes.
+#      valuesObject must be a top-level key of the chart's own values.yaml, a
+#      key that file mentions in a comment, or global. Only top-level keys are
+#      compared, so a misspelt nested key still passes. A key the chart reads
+#      but never mentions in its values.yaml fails too: add it to known_keys.
 #    - A path with no kustomize block must be a kustomization, which step 1
 #      built.
 #    - A source with only a ref serves values files to the charts. Any other
-#      source, such as one with both chart and kustomize, fails.
+#      source, such as one with both chart and kustomize or a helm block with
+#      no chart, fails.
 #    A field this script doesn't apply fails the check rather than being
 #    skipped, so the script grows with the Applications.
 #
@@ -187,12 +190,22 @@ build_kustomize_source() {
   printf '%s\n' "$out"
 }
 
+# Top-level values keys the key check in render_chart_source accepts for any
+# chart: global, which Helm gives every chart, and any key a chart reads
+# without mentioning it in its values.yaml, even in a comment.
+known_keys=(global)
+
 # 3b. A chart source, rendered as Argo CD renders it. Takes the
 # Application's name and namespace, and the source with the Application's
 # other sources by ref name, as JSON.
 render_chart_source() {
-  local app=$1 namespace=$2 src=$3 repo chart version release ref dir file tmp attempt unknown i
+  local app=$1 namespace=$2 src=$3 repo chart version release ref dir file tmp attempt
+  local ours defaults theirs unknown i
   local -a values=() pull=()
+  if [[ -z "$namespace" ]]; then
+    echo "$app has no destination namespace to render its chart into." >&2
+    return 1
+  fi
   repo=$(jq -r .src.repoURL <<< "$src")
   chart=$(jq -r .src.chart <<< "$src")
   version=$(jq -r .src.targetRevision <<< "$src")
@@ -211,9 +224,9 @@ render_chart_source() {
       pull=(helm pull "oci://${repo#oci://}/$chart" --version "$version")
     fi
     for attempt in 1 2 3; do
-      tmp=$(mktemp -d "$work/charts/pull.XXXX")
+      tmp=$(mktemp -d "$work/charts/pull.XXXX") || return 1
       if "${pull[@]}" -d "$tmp" >&2; then
-        mv "$tmp" "$dir"
+        mv "$tmp" "$dir" || return 1
         break
       fi
       rm -rf "$tmp"
@@ -225,6 +238,10 @@ render_chart_source() {
     done
   fi
 
+  if ! jq -e '.src.helm.valueFiles | . == null or type == "array"' <<< "$src" >/dev/null; then
+    echo "$app: helm.valueFiles isn't a list." >&2
+    return 1
+  fi
   while IFS= read -r file; do
     ref=${file%%/*}
     if [[ "$file" != \$*/* ]] || ! jq -e --arg ref "${ref#\$}" '.refs[$ref] | . != null and .chart == null' <<< "$src" >/dev/null; then
@@ -240,21 +257,24 @@ render_chart_source() {
 
   # Unless the chart's schema closes its top level, after a root $ref, a
   # misspelt key renders as if it were unset. Compare our top-level keys with
-  # the chart's defaults instead. No schema, or one we can't read, counts as
+  # the chart's instead: its values.yaml's own, the keys it mentions only in
+  # a comment, and known_keys. No schema, or one we can't read, counts as
   # open.
   if ! tar -xzOf "$dir"/*.tgz "$chart/values.schema.json" 2>/dev/null \
     | jq -e '(if has("$ref") then getpath(.["$ref"] | ltrimstr("#/") | split("/")) else . end).additionalProperties == false' >/dev/null; then
-    unknown=$(comm -23 \
-      <(for ((i = 1; i < ${#values[@]}; i += 2)); do yq -o yaml '. // {} | keys | .[]' "${values[i]}"; done | sort -u) \
-      <(helm show values "$dir"/*.tgz | yq -o yaml '. // {} | keys | .[]' | sort -u))
+    ours=$(for ((i = 1; i < ${#values[@]}; i += 2)); do yq -o yaml '. // {} | keys | .[]' "${values[i]}" || exit; done | sort -u) || return 1
+    defaults=$(helm show values "$dir"/*.tgz) || return 1
+    theirs=$(yq -o yaml '. // {} | keys | .[]' <<< "$defaults") || return 1
+    theirs+=$'\n'$(sed -nE 's/^#+ *([A-Za-z0-9_.-]+):.*/\1/p' <<< "$defaults")
+    unknown=$(comm -23 <(printf '%s\n' "$ours") <(printf '%s\n' "$theirs" "${known_keys[@]}" | sort -u))
     if [[ -n "$unknown" ]]; then
-      echo "$app: values key(s) ${unknown//$'\n'/, } aren't in chart $chart's values.yaml. Its schema accepts unknown keys, so a misspelt one would pass Helm unnoticed." >&2
+      echo "$app: values key(s) ${unknown//$'\n'/, } aren't in chart $chart's values.yaml. Helm wouldn't reject them, so a misspelt key would pass unnoticed. If the chart does read one, add it to known_keys in $0." >&2
       return 1
     fi
   fi
 
   helm template "$release" "$dir"/*.tgz --namespace "$namespace" \
-    --kube-version "$K8S_VERSION" --include-crds "${values[@]}"
+    --kube-version "$K8S_VERSION" --include-crds ${values[@]+"${values[@]}"}
 }
 
 # 3. Each source of the rendered Applications. Each line is one source, with
@@ -269,8 +289,9 @@ sources_failed() {
 sources=
 if [[ -n "$apps" ]]; then
   if ! sources=$(yq ea -o=json -I0 '[select(.kind == "Application")]' <<< "$apps" | jq -c '
-      .[] | (.metadata.name? // null) as $app | (.spec.destination.namespace? // null) as $ns
-      | (.spec.sources? // null) as $many | (.spec.source? // null) as $one
+      .[] | ((.metadata | objects | .name) // null) as $app | ((.spec | objects) // {}) as $spec
+      | (($spec.destination | objects | .namespace) // null) as $ns
+      | ($spec.sources // null) as $many | ($spec.source // null) as $one
       | [if ($many | type) == "array" and ($many | length) > 0 then $many[]
          elif $many != null and ($many | type) != "array" then $many
          else $one end | select(. != null)] as $srcs
@@ -320,10 +341,14 @@ if [[ -n "$sources" ]]; then
       echo "== Application $app"
       echo "$app has a source with both chart and kustomize. The chart render would skip the kustomize block."
       failed="$failed app/$app"
+    elif jq -e '.src.helm and (.src.chart | not)' <<< "$line" >/dev/null; then
+      echo "== Application $app"
+      echo "$app has a source with a helm block but no chart. Argo CD would render its path as a Helm chart, which this script doesn't do."
+      failed="$failed app/$app"
     elif jq -e '.src.chart' <<< "$line" >/dev/null; then
       echo "== Application $app: chart $(jq -r '"\(.src.chart) \(.src.targetRevision), release \(.src.helm.releaseName // .app)"' <<< "$line")"
       check --skip-crds "app/$app/$(jq -r '.src.helm.releaseName // .src.chart' <<< "$line")" \
-        render_chart_source "$app" "$(jq -r .ns <<< "$line")" "$line"
+        render_chart_source "$app" "$(jq -r '.ns | strings' <<< "$line")" "$line"
     elif jq -e '.src.kustomize' <<< "$line" >/dev/null; then
       echo "== Application $app: $(jq -r .src.path <<< "$line") with its kustomize block"
       check "app/$app" build_kustomize_source "$app" "$(jq -c .src <<< "$line")"
