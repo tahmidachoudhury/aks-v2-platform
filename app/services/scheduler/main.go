@@ -191,11 +191,14 @@ func runEvery(ctx context.Context, interval time.Duration, name string, fn func(
 }
 
 // reconcileReservations is the expire_reservations job, which keeps the name
-// its span and the runbooks use (#134). It expires the reservations of orders
-// still pending first, which needs only the database, then settles those of
-// orders that have moved on through inventory-service. The two take different
-// reservations, so the order changes no result, and a slow inventory-service
-// cannot hold expiry up.
+// its span and the runbooks use (#134). Every order that exists keeps its
+// reservation until it ships, is delivered or is cancelled: a pending order's
+// is ended only by its cancel, from the customer, an admin or abandoned_carts
+// after 30 minutes. The job first expires the reservations whose order row
+// does not exist, which needs only the database, then settles those of
+// shipped, delivered and cancelled orders through inventory-service. The two
+// take different reservations, so the order changes no result, and a slow
+// inventory-service cannot hold expiry up.
 func reconcileReservations(ctx context.Context) {
 	expireReservations(ctx)
 	if ctx.Err() == nil {
@@ -206,10 +209,12 @@ func reconcileReservations(ctx context.Context) {
 // settleReservations ends the active reservations of shipped, delivered and
 // cancelled orders through inventory-service, which does the stock maths.
 // /fulfil takes a shipped or delivered order's quantity off stock and
-// reserved. /release returns a cancelled order's. Both claim only active
+// reserved. /release returns a cancelled order's, which is how a pending
+// order's reservation ends once it is cancelled. Both claim only active
 // reservations, so a call that failed, or a run cut short, is repeated on the
-// next run and never settles a reservation twice. An order with no active
-// reservation is not listed, so it deducts nothing.
+// next run and never settles a reservation twice. A pending, confirmed or
+// processing order is not listed, so its reservation is held. An order with
+// no active reservation is not listed either, so it deducts nothing.
 func settleReservations(ctx context.Context) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT DISTINCT r.order_id, o.status FROM reservations r
@@ -269,18 +274,18 @@ func settleReservations(ctx context.Context) {
 	}
 }
 
-// orderLeftPending is true for a reservation whose order has left pending.
-// Such a reservation never expires: a confirmed or processing order holds its
-// stock until it ships, and settleReservations ends the rest. A reservation
-// with no order row still expires.
-const orderLeftPending = `EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id AND orders.status <> 'pending')`
+// orderMissing is true for a reservation whose order row does not exist,
+// such as one reserved by hand for an order ID that was never created. Only
+// such a reservation expires. Every other one is held until its order ships,
+// is delivered or is cancelled, and settleReservations ends it.
+const orderMissing = `NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id)`
 
-// expireReservations releases the expired reservations of orders still
-// pending, or with no order row
+// expireReservations releases the expired reservations whose order row does
+// not exist
 func expireReservations(ctx context.Context) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT id FROM reservations
-		 WHERE status = 'active' AND expires_at < NOW() AND NOT `+orderLeftPending,
+		 WHERE status = 'active' AND expires_at < NOW() AND `+orderMissing,
 	)
 	if err != nil {
 		log.Printf("expire_reservations query error: %v", err)
@@ -326,10 +331,9 @@ func expireReservations(ctx context.Context) {
 // expireReservation marks one reservation expired and returns its stock, in
 // one transaction. The UPDATE claims the reservation only while it is still
 // active, so when two runs overlap, or inventory-service releases it first,
-// the stock is returned once. It checks the order again, as of the claim's
-// own snapshot, so an order confirmed before the run keeps its stock. It
-// reports whether this call returned it. A cancelled ctx rolls the transaction back, leaving the
-// reservation active.
+// the stock is returned once. The claim checks again that the order row is
+// missing. It reports whether this call returned it. A cancelled ctx rolls
+// the transaction back, leaving the reservation active.
 func expireReservation(ctx context.Context, id int) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -341,7 +345,7 @@ func expireReservation(ctx context.Context, id int) (bool, error) {
 	var quantity int
 	err = tx.QueryRow(
 		`UPDATE reservations SET status = 'expired'
-		 WHERE id = $1 AND status = 'active' AND NOT `+orderLeftPending+`
+		 WHERE id = $1 AND status = 'active' AND `+orderMissing+`
 		 RETURNING product_id, quantity`,
 		id,
 	).Scan(&productID, &quantity)
@@ -364,8 +368,10 @@ func expireReservation(ctx context.Context, id int) (bool, error) {
 	return true, nil
 }
 
-// detectAbandonedOrders finds orders stuck in pending for too long. It stops
-// between orders, and aborts its service calls, once ctx is cancelled.
+// detectAbandonedOrders cancels orders stuck in pending for 30 minutes. That
+// cancel is what ends an abandoned cart's reservation: a pending order's
+// reservation never expires. It stops between orders, and aborts its service
+// calls, once ctx is cancelled.
 func detectAbandonedOrders(ctx context.Context) {
 	cutoff := time.Now().Add(-30 * time.Minute)
 
@@ -405,8 +411,8 @@ func detectAbandonedOrders(ctx context.Context) {
 			continue
 		}
 
-		// Release the reserved stock. If this fails, expire_reservations
-		// releases it on its next run, as for any cancelled order.
+		// Release the reserved stock now. If this fails, expire_reservations
+		// releases it on its next run, since the order is now cancelled.
 		code, err = callService(ctx, http.MethodPost, services["inventory"]+"/release",
 			map[string]interface{}{"order_id": id}, nil)
 		if err != nil || code != http.StatusOK {

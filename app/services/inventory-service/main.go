@@ -285,6 +285,10 @@ func handleReserve(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
+	// The scheduler expires a reservation only when its order row does not
+	// exist, and not before expiresAt. For an existing order expiresAt has no
+	// effect: its reservation is held until the order ships, is delivered or
+	// is cancelled (#134).
 	expiresAt := time.Now().Add(15 * time.Minute)
 
 	// Lock the products by id, the order /fulfil and /release lock them in
