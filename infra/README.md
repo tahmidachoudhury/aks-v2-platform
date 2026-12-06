@@ -85,3 +85,5 @@ tofu providers lock -platform=darwin_arm64 -platform=linux_amd64
 ```
 
 After a provider pin or lock file change, your own or one you pull, re-run `make init` and `tofu -chdir=infra/bootstrap init`. `make up` and `make down` don't run init, so they fail on a lock file the installed providers don't match.
+
+CI runs the same checks. [`infra.yml`](../.github/workflows/infra.yml) checks each root a pull request changes, and plans persistent and platform when they change. A merge to main applies persistent only, after two approvals in the `infra` environment: a refreshed plan, then the apply. A merge that changes only Markdown under `infra/` starts no run.
