@@ -114,7 +114,17 @@ The JWT key, admin password and webhook secret refresh hourly and restart one se
 
 ## Storage and restore
 
-_Written under P10-04 (#100)._
+Postgres holds the only durable state, on a 20Gi PVC. Redis has a 10Gi PVC for its AOF.
+
+| Question | Answer |
+| --- | --- |
+| How is the PVC backed? | Azure Disk CSI, StorageClass `premium-zrs`: zone-redundant Premium SSD, so the disk follows its pod to another zone. In [P9-09](docs/drills.md#p9-09-test-zone-failure-and-pod-rescheduling) Postgres came back in another zone with its data in 43 s |
+| Encrypted? | At rest with platform-managed keys. No Disk Encryption Set, since a customer-managed key adds a way to lose every disk for data that lives a day ([Disk encryption](docs/architecture-decisions.md#disk-encryption)) |
+| Snapshotted? | An hourly CronJob takes incremental snapshots of the Postgres disk and keeps the newest six. They go with the cluster each evening |
+| Restore procedure? | `make restore-drill` snapshots `data-postgres-0`, restores it into a temporary Postgres pod and checks the rows. An in-place restore swaps the live PVC for one made from a snapshot |
+| Tested? | The drill passed on the live cluster on 20 November 2026. The in-place restore uses the same path but hasn't been run live |
+
+The StorageClass, the snapshot schedule and the restore commands, copied from the [backup runbook](k8s/backup/README.md), are in [docs/storage.md](docs/storage.md).
 
 ## Scaling
 
