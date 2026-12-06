@@ -3,11 +3,12 @@
 #
 # A one-replica StatefulSet, not a Deployment, so two copies never run. The
 # jobs take no lock and each runs once at startup, so two copies would run
-# every job twice, and expire_reservations would release the same stock
-# twice (ADR Autoscaling). A StatefulSet creates scheduler-0's replacement
-# only once the old pod has gone, on a rollout, a drain, an eviction or a
-# delete. A Deployment's Recreate covers only rollouts. It keeps no state, so
-# it has no volumeClaimTemplates.
+# every job twice (ADR Autoscaling). Stock would stay right, since every
+# reservation is claimed only while it is active, but the work and the
+# abandoned-order cancels would repeat. A StatefulSet creates scheduler-0's
+# replacement only once the old pod has gone, on a rollout, a drain, an
+# eviction or a delete. A Deployment's Recreate covers only rollouts. It
+# keeps no state, so it has no volumeClaimTemplates.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
