@@ -212,6 +212,11 @@ func handleProducts(w http.ResponseWriter, r *http.Request) {
 			httpError(w, "id must not contain / or be . or ..", http.StatusBadRequest)
 			return
 		}
+		// Negative stock makes available negative and puts the product on /low-stock
+		if p.Price < 0 || p.Stock < 0 {
+			httpError(w, "price and stock must not be negative", http.StatusBadRequest)
+			return
+		}
 
 		_, err := db.Exec(
 			"INSERT INTO products (id, name, sku, price, stock) VALUES ($1, $2, $3, $4, $5)",
