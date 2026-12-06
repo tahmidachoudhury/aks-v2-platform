@@ -78,7 +78,7 @@ K -n platform logs deploy/keda-operator --since=10m | grep -iE 'unauthorized|for
 
 Expect the ScaledObject `READY True` and `ACTIVE True` once messages wait, and `keda-hpa-worker` with `MAXPODS 5`. About 390 messages wait when the pause lifts, and one worker drains them in about 20 seconds, inside KEDA's 30-second polling interval. So the scale-out often arrives after the backlog has gone: the worker may go towards 5 replicas for a few minutes, or stay at 1. What proves the trigger is `ACTIVE True` while messages wait, and `keda-hpa-worker`'s target rising above 5 per replica. If it scaled out, it returns to 1 replica after the HPA's 300-second scale-down stabilisation window. `no auth errors` shows `id-keda` read the queue.
 
-The log also holds `Server rejected event` errors ending in `action: Invalid value`. KEDA 2.21.1 sends Events that Kubernetes 1.37 refuses, so those Events are dropped. Scaling works regardless, which is why the check above greps for auth errors, not `error`. Check again on KEDA 2.22.
+The log can also hold `Server rejected event` errors ending in `action: Invalid value`. Since 2.20.0, KEDA puts an Event's message in its `action` field, which the API server limits to 128 characters. The API server refuses any Event with a longer message, and KEDA drops it ([kedacore/keda#8304](https://github.com/kedacore/keda/issues/8304)). This isn't specific to Kubernetes 1.37. The fix, [kedacore/keda#8326](https://github.com/kedacore/keda/pull/8326), isn't merged yet. Scaling works regardless, which is why the check above greps for auth errors, not `error`. We accept the lost Events (#178).
 
 ## Validate
 
