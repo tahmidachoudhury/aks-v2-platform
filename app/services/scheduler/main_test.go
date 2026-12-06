@@ -809,8 +809,10 @@ func TestSettleReservations(t *testing.T) {
 		name      string
 		orders    [][2]interface{} // order id, status
 		replies   map[int]reply    // by order id. Default: 200, 1 settled
+		body      string           // when set, every reply's body in place of the JSON
 		want      []string         // inventory calls, as "path order"
 		wantLogs  string
+		notLogs   string
 		noSettled bool // no "Settled" line at all
 	}{
 		{
@@ -840,6 +842,17 @@ func TestSettleReservations(t *testing.T) {
 			replies:  map[int]reply{1: {http.StatusInternalServerError, 0}},
 			want:     []string{"/fulfil 1", "/fulfil 2"},
 			wantLogs: "/fulfil for shipped order #1 failed (status 500)",
+		},
+		{
+			// inventory committed the claim, so it is not a failure, but
+			// there is no count to add
+			name:      "a 200 whose body cannot be read succeeds uncounted",
+			orders:    [][2]interface{}{{1, "shipped"}},
+			body:      "not json",
+			want:      []string{"/fulfil 1"},
+			wantLogs:  "/fulfil for shipped order #1 succeeded (status 200), but its count could not be read",
+			notLogs:   "failed",
+			noSettled: true,
 		},
 		{name: "nothing to settle", want: nil, noSettled: true},
 	}
@@ -872,6 +885,10 @@ func TestSettleReservations(t *testing.T) {
 					rep = reply{http.StatusOK, 1}
 				}
 				w.WriteHeader(rep.code)
+				if tt.body != "" {
+					io.WriteString(w, tt.body)
+					return
+				}
 				outcome := map[string]string{"/fulfil": "fulfilled", "/release": "released"}[r.URL.Path]
 				json.NewEncoder(w).Encode(map[string]int{"order_id": req.OrderID, outcome: rep.settled})
 			}))
@@ -892,6 +909,9 @@ func TestSettleReservations(t *testing.T) {
 			}
 			if !strings.Contains(logs.String(), tt.wantLogs) {
 				t.Errorf("logs = %q, want %q", logs.String(), tt.wantLogs)
+			}
+			if tt.notLogs != "" && strings.Contains(logs.String(), tt.notLogs) {
+				t.Errorf("logs = %q, want no %q", logs.String(), tt.notLogs)
 			}
 			if tt.noSettled && strings.Contains(logs.String(), "Settled") {
 				t.Errorf("logs = %q, want no Settled line", logs.String())

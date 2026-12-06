@@ -264,6 +264,13 @@ func settleReservations(ctx context.Context) {
 		var got map[string]int
 		code, err := callService(ctx, http.MethodPost, services["inventory"]+path,
 			map[string]interface{}{"order_id": o.id}, &got)
+		if code/100 == 2 && err != nil {
+			// callService decodes only a 2xx body, so the call went through,
+			// and inventory answers only after its commit. Only the count is
+			// lost.
+			log.Printf("expire_reservations: %s for %s order #%d succeeded (status %d), but its count could not be read: %v", path, o.status, o.id, code, err)
+			continue
+		}
 		if err != nil || code != http.StatusOK {
 			log.Printf("expire_reservations: %s for %s order #%d failed (status %d): %v", path, o.status, o.id, code, err)
 			continue
