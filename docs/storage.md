@@ -132,6 +132,8 @@ k patch cronjob postgres-snapshot -p '{"spec":{"suspend":false}}'
 k delete job pre-restore --ignore-not-found
 ```
 
+The StatefulSet must keep the default `persistentVolumeClaimRetentionPolicy` (`Retain`). With `whenScaled: Delete`, any scale-down deletes the PVC.
+
 A restore loses every write since the snapshot. Use it as a last resort after a bad migration or a mistake during the day ([Database migrations](architecture-decisions.md#database-migrations)).
 
 ## Trade-offs
