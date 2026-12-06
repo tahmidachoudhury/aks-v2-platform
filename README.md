@@ -92,7 +92,14 @@ Nine Go services run in one AKS cluster, on a system pool and Node Auto Provisio
 
 ## Deployment pipeline
 
-_Written under P10-02 (#98)._
+A change reaches the cluster through Git, never from CI. For a payment-service change:
+
+1. The pull request runs the three gates. `app.yml` tests, builds and Trivy-scans payment-service only.
+2. On merge, `app.yml` builds it again on main, and its `push` job pushes `payment-service:<tag>` to ACR as `id-gh-app`.
+3. The `bump` job's GitHub App opens a pull request that pins the tag in the payment-service dev overlay. It merges itself once its gates pass.
+4. Argo CD sees the overlay change within about three minutes and syncs payment-service alone, one pod at a time.
+
+In P9-11 this took 6 min 47 s from merge to the new code running, and no other service moved. App and infra changes stay apart by path, identity and approval. `app.yml` runs on `app/services/**` and can only push images. `infra.yml` runs on `infra/**` and applies only `persistent`, after two approvals. No workflow holds cluster credentials, so Argo CD does every deploy. The full walkthrough, with timings, is in [docs/pipeline.md](docs/pipeline.md).
 
 ## Secrets
 
