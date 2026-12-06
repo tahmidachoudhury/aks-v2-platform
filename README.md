@@ -2,10 +2,10 @@
 
 # AKS v2 Platform
 
-**A nine-service order platform on Azure Kubernetes Service, run like production and rebuilt every day.**
+**A nine-service order platform on Azure Kubernetes Service, run like production and rebuilt every working day.**
 
-Go services, Postgres and Redis on one AKS cluster across three zones. OpenTofu builds Azure,
-Argo CD builds the cluster from Git, and GitHub Actions ships only the service that changed.
+Go services, Postgres and Redis on one AKS cluster across three zones. OpenTofu builds Azure and the cluster,
+Argo CD installs what runs in it from Git, and GitHub Actions ships only the service that changed.
 
 [![app](https://img.shields.io/github/actions/workflow/status/tahmidachoudhury/aks-v2-platform/app.yml?branch=main&label=app)](https://github.com/tahmidachoudhury/aks-v2-platform/actions/workflows/app.yml)
 [![infra](https://img.shields.io/github/actions/workflow/status/tahmidachoudhury/aks-v2-platform/infra.yml?branch=main&label=infra)](https://github.com/tahmidachoudhury/aks-v2-platform/actions/workflows/infra.yml)
@@ -18,13 +18,13 @@ Argo CD builds the cluster from Git, and GitHub Actions ships only the service t
 
 ---
 
-**TL;DR:** A production-style platform for a nine-service order system on AKS. OpenTofu builds Azure in roots split by lifecycle, Argo CD installs everything in the cluster from this repo, and GitHub Actions builds, scans and deploys only the service that changed. The cluster is destroyed every evening and rebuilt every morning to stay within about £100 a month, so it must come back with no manual steps.
+**TL;DR:** A production-style platform for a nine-service order system on AKS. OpenTofu builds Azure in roots split by lifecycle, Argo CD installs everything in the cluster from this repo, and GitHub Actions builds, scans and deploys only the service that changed. The cluster is destroyed every evening and rebuilt every working day to stay within about £100 a month, so it must come back with no manual steps beyond approving the applies.
 
-- **Rebuilt from Git every morning.** `make up` applies the platform root, then Argo CD. Argo CD brings up the rest in sync waves: node pools, secrets, ingress, data, migrations, then the nine services. `make down` removes it all each evening.
+- **Rebuilt from Git every working day.** `make up` applies the platform root, then Argo CD. Argo CD brings up the rest in sync waves: node pools, secrets, ingress, data, migrations, then the nine services. `make down` removes it all each evening.
 - **Ships only what changed.** `app.yml` tests, builds and Trivy-scans each changed service and pushes it to ACR, tagged with its last commit. A GitHub App opens the pull request that pins the new tag, and Argo CD syncs that service.
-- **No long-lived Azure credentials.** GitHub Actions signs in with OIDC federated to Entra ID. Services that call Azure use Workload ID. Secrets come from Key Vault through External Secrets Operator.
-- **Drilled, not assumed.** Six drills ran on the live cluster: bad-image rollback, dead-lettering, payment outage, secret rotation, zone failure and rollout under load. Times and results are in [docs/drills.md](docs/drills.md).
-- **Every choice priced.** Each decision compares its options on cost, using the Azure Retail Prices API and vendor pages, and says where a production team would choose differently.
+- **No long-lived Azure credentials.** GitHub Actions signs in with OIDC federated to Entra ID. Services that call Azure use Microsoft Entra Workload ID. Secrets come from Key Vault through External Secrets Operator.
+- **Tested on the live cluster.** Eleven drills ran on the live cluster, among them bad-image rollback, dead-lettering, a payment outage, secret rotation, a Postgres kill, zone failure and rollout under load. Times and results are in [docs/drills.md](docs/drills.md).
+- **Costed where cost decides.** Each infrastructure choice is priced from the Azure Retail Prices API and vendor pages, and says where a production team would choose differently.
 
 ---
 
@@ -88,7 +88,7 @@ Nine Go services run in one AKS cluster, on a system pool and Node Auto Provisio
 
 **Postgres: a StatefulSet, not Flexible Server.** The brief asks for Postgres on a StatefulSet, and running stateful workloads on Kubernetes is the point of the build. The data is disposable, since Postgres starts empty every morning, and the disk costs about $9.58 a month. Flexible Server's Burstable B1ms tier, about $18 a month, doesn't fit: it allows 35 connections, and the services' pools can open 115 at one replica each. The tier a production team should use, General Purpose D2ds_v5 with zone-redundant HA, costs about $309 a month. We give up its failover, point-in-time restore and managed backups. One pod means a reschedule is downtime: new orders failed for about 26 s in [P9-03](docs/drills.md#p9-03-prove-persistence-across-pod-restarts). The restore is ours, and `make restore-drill` tests it ([Restore drill](k8s/backup/README.md#restore-drill-p5-06)).
 
-**Kustomize for our manifests, Helm for other people's.** Each of the nine services is plain YAML, a Kustomize base and a dev overlay with no template logic, so what is in Git is what runs. Third-party software comes from its vendor's Helm chart, pinned by version in [`argocd/apps`](argocd/apps): Traefik, cert-manager, External Secrets Operator, ExternalDNS, Reloader, KEDA and the OpenTelemetry Collector. Helm suits software you install. Kustomize suits manifests you own and vary per environment. To avoid nine near-identical bases, the shared pod shape lives in one Kustomize component, [`k8s/apps/components/service`](k8s/apps/components/service). Each base keeps only its port, config, Secret and identity. One Helm chart for all nine was the alternative. It means less duplication, but template logic in our manifests and every service change going through the shared chart.
+**Kustomize for our manifests, Helm for other people's.** Each of the nine services is plain YAML, a Kustomize base and a dev overlay with no template logic, so what is in Git is what runs. Third-party software comes from its vendor's Helm chart, pinned by version in [`argocd/apps`](argocd/apps): Traefik, cert-manager, External Secrets Operator, ExternalDNS, Reloader, KEDA and the OpenTelemetry Collector. Helm suits software you install. Kustomize suits manifests you own and vary per environment. To avoid nine near-identical bases, the shared pod shape lives in Kustomize components under [`k8s/apps/components`](k8s/apps/components): `service` for every workload, and `host-spread` for the five multi-replica services. Each base keeps what differs: its port, config, Secret, identity, NetworkPolicy, disruption budget and HPA range. One Helm chart for all nine was the alternative. It means less duplication, but template logic in our manifests and every service change going through the shared chart.
 
 ## Deployment pipeline
 
