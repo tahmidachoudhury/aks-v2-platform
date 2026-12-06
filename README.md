@@ -23,7 +23,7 @@ Argo CD installs what runs in it from Git, and GitHub Actions ships only the ser
 - **Rebuilt from Git every working day.** `make up` applies the platform root, then Argo CD. Argo CD brings up the rest in sync waves: node pools, secrets, ingress, data, migrations, then the nine services. `make down` removes it all each evening.
 - **Ships only what changed.** `app.yml` tests, builds and Trivy-scans each changed service and pushes it to ACR, tagged with its last commit. A GitHub App opens the pull request that pins the new tag, and Argo CD syncs that service.
 - **No long-lived Azure credentials.** GitHub Actions signs in with OIDC federated to Entra ID. Services that call Azure use Microsoft Entra Workload ID. Secrets come from Key Vault through External Secrets Operator.
-- **Tested on the live cluster.** Eleven drills ran on the live cluster, among them bad-image rollback, dead-lettering, a payment outage, secret rotation, a Postgres kill, zone failure and rollout under load. Times and results are in [docs/drills.md](docs/drills.md).
+- **Drilled live.** Eleven drills ran on the cluster, among them bad-image rollback, dead-lettering, a payment outage, secret rotation, a Postgres kill, zone failure and rollout under load. Times and results are in [docs/drills.md](docs/drills.md).
 - **Costed where cost decides.** Each infrastructure choice is priced from the Azure Retail Prices API and vendor pages, and says where a production team would choose differently.
 
 ---
