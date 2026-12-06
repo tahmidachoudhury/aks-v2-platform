@@ -923,3 +923,32 @@ only `platform`'s side decided, probed 13 targets before and after.
   scale-out wasn't seen, only the metric it scales on.
 - The collectors serve their own metrics on the pod IP, not localhost, so port-forward couldn't
   read them. The probe read them before the apply and after the removal instead.
+
+## #179: A drifted general node moves to the new spec by hand
+
+Status: TODO. Card [#179](https://github.com/tahmidachoudhury/aks-v2-platform/issues/179), the
+manual path in [apps](../k8s/apps/README.md#disruption-and-spread). No quota raise.
+
+### What was run
+
+The drift came from one annotation on the `general` NodePool's template, which Karpenter hashes, so
+both `general` NodeClaims turned Drifted. A second disruption budget, `nodes: "0"` for `Drifted`,
+kept NAP's own drift attempts out of the way, and `argocd.argoproj.io/skip-reconcile` on the
+`node-pools` Application kept Argo CD from undoing either. The node holding only the five's second
+replicas was cordoned and its NodeClaim deleted. Then the annotation came off and the replacement
+went through the same steps, so the drill ended with no drifted node.
+
+| Time (UTC) | What happened |
+| --- | --- |
+| TODO | TODO |
+
+### Result
+
+- TODO: drifted NodeClaim to replacement node Ready, both rounds.
+- TODO: the lowest Ready count any of the five reached, from the watch log.
+- TODO: NAP's own drift attempt before the budget went on, and its quota error if it failed.
+- TODO: the new NodeClaim's `karpenter.sh/nodepool-hash` against the NodePool's.
+
+### Deviations
+
+- TODO
