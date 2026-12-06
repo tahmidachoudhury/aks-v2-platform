@@ -9,7 +9,7 @@ resources:
 # The registry stays a placeholder until its Application in argocd/apps fills it in.
 images:
   - name: ACR_LOGIN_SERVER/scheduler
-    newTag: fe4464334ab2
+    newTag: f779d8c46039
 
 # Always exactly one, in every environment: the jobs have no lock. See the
 # base for why it is a StatefulSet.
