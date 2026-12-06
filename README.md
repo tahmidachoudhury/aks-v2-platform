@@ -55,9 +55,13 @@ The service images must already be in ACR. `app.yml` pushes them from main, or `
 | :---: | :---: |
 | ![Admin dashboard](docs/screenshots/readme/dashboard.png) | ![Argo CD](docs/screenshots/readme/argocd.png) |
 
-| New Relic service dashboard |
-| :---: |
-| ![New Relic service dashboard](docs/screenshots/readme/newrelic.png) |
+| New Relic service dashboard | An `app.yml` run: build and scan, push, then the tag bump |
+| :---: | :---: |
+| ![New Relic service dashboard](docs/screenshots/readme/newrelic.png) | ![app.yml pipeline run](docs/screenshots/readme/pipeline.png) |
+
+| The project board | A finished card, closed with its proof ([#84](https://github.com/tahmidachoudhury/aks-v2-platform/issues/84)) |
+| :---: | :---: |
+| ![The AKS v2 Platform project board](docs/screenshots/readme/project-board.png) | ![Issue #84 with its closing note](docs/screenshots/readme/issue.png) |
 
 ---
 
