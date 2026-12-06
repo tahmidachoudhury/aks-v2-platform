@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -193,12 +194,13 @@ func runEvery(ctx context.Context, interval time.Duration, name string, fn func(
 // reconcileReservations is the expire_reservations job, which keeps the name
 // its span and the runbooks use (#134). Every order that exists keeps its
 // reservation until it ships, is delivered or is cancelled: a pending order's
-// is ended only by its cancel, from the customer, an admin or abandoned_carts
-// after 30 minutes. The job first expires the reservations whose order row
-// does not exist, which needs only the database, then settles those of
-// shipped, delivered and cancelled orders through inventory-service. The two
-// take different reservations, so the order changes no result, and a slow
-// inventory-service cannot hold expiry up.
+// is ended by its cancel, from the customer, an admin or abandoned_carts after
+// abandonedAfter, or by the backstop once the order has been pending for
+// stalePendingAfter. The job first expires the expirable reservations, those
+// whose order row does not exist and the backstop's, which needs only the
+// database, then settles those of shipped, delivered and cancelled orders
+// through inventory-service. The two take different reservations, so the
+// order changes no result, and a slow inventory-service cannot hold expiry up.
 func reconcileReservations(ctx context.Context) {
 	expireReservations(ctx)
 	if ctx.Err() == nil {
@@ -275,31 +277,45 @@ func settleReservations(ctx context.Context) {
 }
 
 // orderMissing is true for a reservation whose order row does not exist,
-// such as one reserved by hand for an order ID that was never created. Only
-// such a reservation expires. Every other one is held until its order ships,
-// is delivered or is cancelled, and settleReservations ends it.
+// such as one reserved by hand for an order ID that was never created.
 const orderMissing = `NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id)`
 
-// expireReservations releases the expired reservations whose order row does
-// not exist
+// expirable is true for the reservations expireReservations ends: those whose
+// order row is missing and, as the backstop for abandoned_carts, those whose
+// order is still pending stalePendingAfter after it was created. Every other
+// reservation is held until its order ships, is delivered or is cancelled,
+// and settleReservations ends it.
+var expirable = fmt.Sprintf(`(%s OR EXISTS (SELECT 1 FROM orders
+	WHERE orders.id = reservations.order_id AND orders.status = 'pending'
+	AND orders.created_at < NOW() - INTERVAL '%d minutes'))`,
+	orderMissing, int(stalePendingAfter/time.Minute))
+
+// expireReservations releases the expired reservations that are expirable. It
+// counts those whose order row is missing apart from the backstop's, and logs
+// the backstop's as a warning: each is an order abandoned_carts should have
+// cancelled.
 func expireReservations(ctx context.Context) {
 	rows, err := db.QueryContext(ctx,
-		`SELECT id FROM reservations
-		 WHERE status = 'active' AND expires_at < NOW() AND `+orderMissing,
+		`SELECT id, `+orderMissing+` FROM reservations
+		 WHERE status = 'active' AND expires_at < NOW() AND `+expirable,
 	)
 	if err != nil {
 		log.Printf("expire_reservations query error: %v", err)
 		return
 	}
-	var ids []int
+	type reservation struct {
+		id       int
+		orphaned bool
+	}
+	var expired []reservation
 	for rows.Next() {
-		var id int
-		if err := rows.Scan(&id); err != nil {
+		var r reservation
+		if err := rows.Scan(&r.id, &r.orphaned); err != nil {
 			rows.Close()
 			log.Printf("expire_reservations scan error: %v", err)
 			return
 		}
-		ids = append(ids, id)
+		expired = append(expired, r)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -307,33 +323,44 @@ func expireReservations(ctx context.Context) {
 		return
 	}
 
-	count := 0
-	for i, id := range ids {
+	orphaned, stale := 0, 0
+	for i, r := range expired {
 		if ctx.Err() != nil {
-			log.Printf("expire_reservations: shutting down, %d reservations left for the next run", len(ids)-i)
+			log.Printf("expire_reservations: shutting down, %d reservations left for the next run", len(expired)-i)
 			break
 		}
-		released, err := expireReservation(ctx, id)
+		released, err := expireReservation(ctx, r.id)
 		if err != nil {
-			log.Printf("expire_reservations: reservation %d: %v", id, err)
+			log.Printf("expire_reservations: reservation %d: %v", r.id, err)
 			continue
 		}
-		if released {
-			count++
+		if !released {
+			continue
+		}
+		if r.orphaned {
+			orphaned++
+		} else {
+			stale++
 		}
 	}
 
-	if count > 0 {
-		log.Printf("Expired %d reservations", count)
+	if orphaned > 0 {
+		log.Printf("Expired %d reservations with no order", orphaned)
+	}
+	if stale > 0 {
+		log.Printf("WARNING: Expired %d reservations of orders pending over %d minutes: abandoned_carts may be failing",
+			stale, int(stalePendingAfter/time.Minute))
 	}
 }
 
 // expireReservation marks one reservation expired and returns its stock, in
 // one transaction. The UPDATE claims the reservation only while it is still
 // active, so when two runs overlap, or inventory-service releases it first,
-// the stock is returned once. The claim checks again that the order row is
-// missing. It reports whether this call returned it. A cancelled ctx rolls
-// the transaction back, leaving the reservation active.
+// the stock is returned once. The claim checks expirable again, so a
+// reservation that stopped being expirable since the list, such as one whose
+// order was confirmed, is held. It reports whether this call returned the
+// stock. A cancelled ctx rolls the transaction back, leaving the reservation
+// active.
 func expireReservation(ctx context.Context, id int) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -345,7 +372,7 @@ func expireReservation(ctx context.Context, id int) (bool, error) {
 	var quantity int
 	err = tx.QueryRow(
 		`UPDATE reservations SET status = 'expired'
-		 WHERE id = $1 AND status = 'active' AND `+orderMissing+`
+		 WHERE id = $1 AND status = 'active' AND `+expirable+`
 		 RETURNING product_id, quantity`,
 		id,
 	).Scan(&productID, &quantity)
@@ -368,17 +395,31 @@ func expireReservation(ctx context.Context, id int) (bool, error) {
 	return true, nil
 }
 
-// detectAbandonedOrders cancels orders stuck in pending for 30 minutes,
+// abandonedAfter is how long an order may stay pending before
+// abandoned_carts cancels it.
+const abandonedAfter = 30 * time.Minute
+
+// stalePendingAfter is the backstop for an abandoned_carts that fails to
+// cancel: a reservation whose order is still pending this long after it was
+// created expires all the same. At 4x abandonedAfter, abandoned_carts has had
+// 90 minutes, 18 of its five-minute runs, to cancel the order, so a backstop
+// expiry means it is failing rather than late, and a stuck order's stock is
+// still back within about 2 hours. An order confirmed after its reservation
+// expired this way goes ahead without one, and deducts nothing when it ships.
+const stalePendingAfter = 4 * abandonedAfter
+
+// detectAbandonedOrders cancels orders stuck in pending for abandonedAfter,
 // through order-service. That cancel is what ends an abandoned cart's
-// reservation: a pending order's reservation never expires. It does not
-// release the stock itself. The next expire_reservations run releases it, as
+// reservation: a pending order's reservation does not expire until
+// stalePendingAfter, the backstop if this job fails. It does not release the
+// stock itself. The next expire_reservations run releases it, as
 // for any cancelled order, keyed on the order's status at that moment. A
 // confirm racing the cancel can win order-service's status write, and a
 // release here would then take the stock of an order that is going ahead. So
 // an abandoned cart's stock comes back up to a minute after its cancel. It
 // stops between orders, and aborts its service calls, once ctx is cancelled.
 func detectAbandonedOrders(ctx context.Context) {
-	cutoff := time.Now().Add(-30 * time.Minute)
+	cutoff := time.Now().Add(-abandonedAfter)
 
 	rows, err := db.QueryContext(ctx,
 		`SELECT id FROM orders
