@@ -1,6 +1,6 @@
 # Scaling strategy
 
-**TL;DR:** The seven HTTP services scale with an HPA on CPU, at 70% of their 40m request. The worker scales with KEDA on the Service Bus queue, 5 messages per replica, from 1 to 5. The scheduler, Postgres and Redis stay at one replica, because a second copy would be wrong, not just wasteful. Postgres connections break first, not CPU: at their HPA maximums the services' pools can open 315 of the 347 connections `app` may use, and several rollouts at once would pass that. Under load in P6-09, api-gateway's HPA went from 2 to 3 and KEDA took the worker from 1 to 5. At the steady load of the P9-04 test, 0 of 113,410 requests failed.
+**TL;DR:** The seven HTTP services scale with an HPA on CPU, at 70% of their 40m request. The worker scales with KEDA on the Service Bus queue, 5 messages per replica, from 1 to 5. The scheduler, Postgres and Redis stay at one replica: a second scheduler would release the same expired reservation twice, and a second Postgres or Redis would be a separate, empty store. Postgres connections break first, not CPU: at their HPA maximums the services' pools can open 315 of the 347 connections `app` may use, and several rollouts at once would pass that. Under load in P6-09, api-gateway's HPA went from 2 to 3 and KEDA took the worker from 1 to 5. At the steady load of the P9-04 test, 0 of 113,410 requests failed.
 
 ## What scales, and on what
 
