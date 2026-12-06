@@ -412,12 +412,17 @@ const stalePendingAfter = 4 * abandonedAfter
 // through order-service. That cancel is what ends an abandoned cart's
 // reservation: a pending order's reservation does not expire until
 // stalePendingAfter, the backstop if this job fails. It does not release the
-// stock itself. The next expire_reservations run releases it, as
-// for any cancelled order, keyed on the order's status at that moment. A
-// confirm racing the cancel can win order-service's status write, and a
-// release here would then take the stock of an order that is going ahead. So
-// an abandoned cart's stock comes back up to a minute after its cancel. It
-// stops between orders, and aborts its service calls, once ctx is cancelled.
+// stock itself. The next expire_reservations run releases it, as for any
+// cancelled order, keyed on the order's status at that moment, so an abandoned
+// cart's stock comes back up to a minute after its cancel. order-service
+// writes a new status without checking the one it read, so a confirm racing
+// the cancel can land after it and win. If the confirm lands before the next
+// settle run, the order keeps its reservation, which a release here would
+// have taken. If it lands after settle has released the cancelled order's
+// reservation, the order ends up confirmed with no reservation and deducts
+// nothing when it ships. That lost update in order-service is a separate
+// issue. It stops between orders, and aborts its service calls, once ctx is
+// cancelled.
 func detectAbandonedOrders(ctx context.Context) {
 	cutoff := time.Now().Add(-abandonedAfter)
 
