@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -76,6 +77,7 @@ func main() {
 	mux.HandleFunc("/products/", handleProduct)
 	mux.HandleFunc("/reserve", handleReserve)
 	mux.HandleFunc("/release", handleRelease)
+	mux.HandleFunc("/fulfil", handleFulfil)
 	mux.HandleFunc("/low-stock", handleLowStock)
 
 	port := getEnv("PORT", "8082")
@@ -369,13 +371,31 @@ func handleReserve(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleRelease returns an order's reserved stock, for an order that will
+// not go ahead.
 func handleRelease(w http.ResponseWriter, r *http.Request) {
+	settleReservations(w, r, "released",
+		"UPDATE products SET reserved = GREATEST(reserved - $1, 0), updated_at = NOW() WHERE id = $2")
+}
+
+// handleFulfil takes an order's reserved stock out of stock for good, once
+// the order has shipped (#134). The scheduler calls it for each shipped or
+// delivered order that still has an active reservation.
+func handleFulfil(w http.ResponseWriter, r *http.Request) {
+	settleReservations(w, r, "fulfilled",
+		"UPDATE products SET stock = stock - $1, reserved = GREATEST(reserved - $1, 0), updated_at = NOW() WHERE id = $2")
+}
+
+// settleReservations moves an order's active reservations to status and runs
+// productUpdate, with the quantity and product id, for each one, in one
+// transaction. It answers how many it settled, under the status's name.
+func settleReservations(w http.ResponseWriter, r *http.Request, status, productUpdate string) {
 	if r.Method != http.MethodPost {
 		httpError(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Orders reserve and release stock through internal callers, not customers
+	// Orders reserve and settle stock through internal callers, not customers
 	if !privileged(r) {
 		httpError(w, "forbidden", http.StatusForbidden)
 		return
@@ -396,18 +416,18 @@ func handleRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
-	// Claim the order's active reservations before returning any stock. The
-	// UPDATE takes only rows still active, so when the scheduler's
-	// expire_reservations claims a row at the same time, one of them returns
-	// its stock and the other skips it.
+	// Claim the order's active reservations before touching any stock. The
+	// UPDATE takes only rows still active, so a repeated call settles
+	// nothing, and when the scheduler's expire_reservations claims a row at
+	// the same time, only one of them changes its stock.
 	rows, err := tx.Query(
-		`UPDATE reservations SET status = 'released'
+		`UPDATE reservations SET status = $2
 		 WHERE order_id = $1 AND status = 'active'
 		 RETURNING product_id, quantity`,
-		req.OrderID,
+		req.OrderID, status,
 	)
 	if err != nil {
-		httpError(w, "release update failed", http.StatusInternalServerError)
+		httpError(w, "claim failed", http.StatusInternalServerError)
 		return
 	}
 
@@ -431,10 +451,12 @@ func handleRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Lock the products in one order, by id, so two settles that share
+	// products wait for each other rather than deadlock
+	sort.Slice(items, func(i, j int) bool { return items[i].productID < items[j].productID })
 	for _, it := range items {
-		if _, err := tx.Exec("UPDATE products SET reserved = GREATEST(reserved - $1, 0), updated_at = NOW() WHERE id = $2",
-			it.quantity, it.productID); err != nil {
-			httpError(w, "release update failed", http.StatusInternalServerError)
+		if _, err := tx.Exec(productUpdate, it.quantity, it.productID); err != nil {
+			httpError(w, "stock update failed", http.StatusInternalServerError)
 			return
 		}
 	}
@@ -446,7 +468,7 @@ func handleRelease(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"order_id": req.OrderID,
-		"released": len(items),
+		status:     len(items),
 	})
 }
 
