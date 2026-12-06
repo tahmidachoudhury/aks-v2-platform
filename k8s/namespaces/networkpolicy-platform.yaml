@@ -176,6 +176,8 @@ spec:
           port: 6443
 ---
 # KEDA's metrics server asks the operator for each scaler's value over gRPC.
+# The selector takes every pod of the keda release, so a pod the chart adds,
+# such as its admission webhook, gets these rules too and no others.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -257,7 +259,11 @@ spec:
           port: 6379
 ---
 # Each agent reads its own node's kubelet on 10250, at the node's address.
-# A node can't be named, so this is the port alone.
+# A node can't be named, so this opens TCP 10250 to any address, not just
+# that kubelet: every node's kubelet, and anything else listening on 10250.
+# The trade-off is accepted because the kubelet still authenticates and
+# authorises each call, and the agent's ServiceAccount may read only
+# nodes/stats and nodes/pods there.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

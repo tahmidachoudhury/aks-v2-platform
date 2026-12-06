@@ -12,7 +12,7 @@ Filled by P4-07 (#54).
 | `namespace-data.yaml` | `Namespace` | `data` | Postgres and Redis |
 | `namespace-platform.yaml` | `Namespace` | `platform` | Traefik, cert-manager, ExternalDNS, External Secrets, Reloader, KEDA and the OpenTelemetry Collector |
 | `quota-<namespace>.yaml` | `ResourceQuota`, `LimitRange` | The namespace's name | Caps the namespace and gives containers default requests |
-| `networkpolicy-<namespace>.yaml` | `NetworkPolicy` | `default-deny`, `allow-dns`, `allow-otel-collector` in `apps`, and in `platform` `allow-https-egress` and one policy per component | Blocks all traffic in and out, then lets every pod reach CoreDNS, the nine services reach the collector, and each `platform` component make its own calls |
+| `networkpolicy-<namespace>.yaml` | `NetworkPolicy` | `default-deny`, `allow-dns`, `allow-otel-collector` in `apps`, and in `platform` `allow-https-egress` and the per-flow policies | Blocks all traffic in and out, then lets every pod reach CoreDNS, the nine services reach the collector, and each `platform` component make its own calls |
 
 ## Who owns the namespaces
 
@@ -87,7 +87,7 @@ They live here, not with the workloads, because they belong to the namespace: Ar
 | KEDA operator | In | KEDA metrics server | 9666 | The same call |
 | Cluster collector, `otel-cluster` | In | The nine services in `apps` | 4317, 4318 | OTLP, the peer of `allow-otel-collector` |
 | Cluster collector | Out | Postgres and Redis in `data` | 5432, 6379 | Their metrics |
-| Agent collectors, `otel-agent` | Out | Any address | 10250 | Their own node's kubelet |
+| Agent collectors, `otel-agent` | Out | Any address | 10250 | Their own node's kubelet. A node can't be named, so the rule opens 10250 to any address, every node's kubelet included. The kubelet still authorises each call, and the agent may read only `nodes/stats` and `nodes/pods` |
 
 ExternalDNS, Reloader, the External Secrets controller and cert-controller, and cert-manager's cainjector need only the shared rules. Nothing else gets in. The metrics ports (Traefik 9100, cert-manager 9402, External Secrets and KEDA 8080, Reloader 9090, ExternalDNS 7979) are closed, since nothing in the cluster scrapes them. The Traefik dashboard on 8080 is reached with `kubectl port-forward`, which doesn't cross the pod network.
 
