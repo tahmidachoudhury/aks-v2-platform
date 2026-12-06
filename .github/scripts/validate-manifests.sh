@@ -20,6 +20,11 @@
 #      files, where $values is this checkout, then its valuesObject, which
 #      wins, as in Argo CD. CRDs are included, and only these renders skip
 #      them in kubeconform, which has no schema for a CustomResourceDefinition.
+#      Helm rejects a key a chart doesn't know only when the chart's
+#      values.schema.json closes its top level with additionalProperties:
+#      false. For any other chart, each top-level key in our values files and
+#      valuesObject must be a top-level key in the chart's own values.yaml.
+#      Only top-level keys are compared: a misspelt nested key still passes.
 #    - A path with no kustomize block must be a kustomization, which step 1
 #      built.
 #    - A source with only a ref serves values files to the charts. Any other
@@ -186,7 +191,7 @@ build_kustomize_source() {
 # Application's name and namespace, and the source with the Application's
 # other sources by ref name, as JSON.
 render_chart_source() {
-  local app=$1 namespace=$2 src=$3 repo chart version release ref dir file tmp attempt
+  local app=$1 namespace=$2 src=$3 repo chart version release ref dir file tmp attempt unknown i
   local -a values=() pull=()
   repo=$(jq -r .src.repoURL <<< "$src")
   chart=$(jq -r .src.chart <<< "$src")
@@ -231,6 +236,21 @@ render_chart_source() {
   if jq -e '.src.helm.valuesObject' <<< "$src" >/dev/null; then
     jq '.src.helm.valuesObject' <<< "$src" > "$dir/values-object-$release.json"
     values+=(-f "$dir/values-object-$release.json")
+  fi
+
+  # Unless the chart's schema closes its top level, after a root $ref, a
+  # misspelt key renders as if it were unset. Compare our top-level keys with
+  # the chart's defaults instead. No schema, or one we can't read, counts as
+  # open.
+  if ! tar -xzOf "$dir"/*.tgz "$chart/values.schema.json" 2>/dev/null \
+    | jq -e '(if has("$ref") then getpath(.["$ref"] | ltrimstr("#/") | split("/")) else . end).additionalProperties == false' >/dev/null; then
+    unknown=$(comm -23 \
+      <(for ((i = 1; i < ${#values[@]}; i += 2)); do yq -o yaml '. // {} | keys | .[]' "${values[i]}"; done | sort -u) \
+      <(helm show values "$dir"/*.tgz | yq -o yaml '. // {} | keys | .[]' | sort -u))
+    if [[ -n "$unknown" ]]; then
+      echo "$app: values key(s) ${unknown//$'\n'/, } aren't in chart $chart's values.yaml. Its schema accepts unknown keys, so a misspelt one would pass Helm unnoticed." >&2
+      return 1
+    fi
   fi
 
   helm template "$release" "$dir"/*.tgz --namespace "$namespace" \
