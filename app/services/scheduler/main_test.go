@@ -128,6 +128,7 @@ const (
 
 var (
 	expiredList  = sqlText("SELECT id, " + orderMissingSQL + " FROM reservations WHERE status = 'active' AND expires_at < NOW() AND " + expirableSQL)
+	orderLock    = sqlText("SELECT 1 FROM orders WHERE id = (SELECT order_id FROM reservations WHERE id = $1) FOR SHARE")
 	expiredClaim = sqlText("UPDATE reservations SET status = 'expired' WHERE id = $1 AND status = 'active' AND " + expirableSQL)
 )
 
@@ -139,6 +140,14 @@ func orphans(ids ...int) *sqlmock.Rows {
 		rows.AddRow(id, true)
 	}
 	return rows
+}
+
+// beginExpiry expects the start of expireReservation's transaction for
+// reservation id: BEGIN, then the share lock on its order row, which comes
+// before the claim so a confirm in flight is either seen or made to wait.
+func beginExpiry(mock sqlmock.Sqlmock, id int) {
+	mock.ExpectBegin()
+	mock.ExpectExec(orderLock).WithArgs(id).WillReturnResult(sqlmock.NewResult(0, 1))
 }
 
 // call is one request a fake backend received.
@@ -492,7 +501,7 @@ func TestJobsStopWhenCancelled(t *testing.T) {
 func TestExpireReservationsStopsMidLoop(t *testing.T) {
 	mock := mockDB(t)
 	mock.ExpectQuery(expiredList).WillReturnRows(orphans(1, 2, 3))
-	mock.ExpectBegin()
+	beginExpiry(mock, 1)
 	mock.ExpectQuery(expiredClaim).WithArgs(1).
 		WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}).AddRow("p1", 2))
 	// Shutdown starts while the first stock update runs
@@ -598,7 +607,7 @@ func TestExpireReservations(t *testing.T) {
 					product string
 					qty     int
 				}{{1, "p1", 2}, {2, "p2", 1}} {
-					mock.ExpectBegin()
+					beginExpiry(mock, r.id)
 					mock.ExpectQuery(claim).WithArgs(r.id).WillReturnRows(claimed(r.product, r.qty))
 					mock.ExpectExec(release).WithArgs(r.qty, r.product).WillReturnResult(sqlmock.NewResult(0, 1))
 					mock.ExpectCommit()
@@ -609,10 +618,10 @@ func TestExpireReservations(t *testing.T) {
 		{
 			name: "already expired by another run is skipped",
 			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin()
+				beginExpiry(mock, 1)
 				mock.ExpectQuery(claim).WithArgs(1).WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}))
 				mock.ExpectRollback()
-				mock.ExpectBegin()
+				beginExpiry(mock, 2)
 				mock.ExpectQuery(claim).WithArgs(2).WillReturnRows(claimed("p2", 1))
 				mock.ExpectExec(release).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
 				mock.ExpectCommit()
@@ -622,11 +631,11 @@ func TestExpireReservations(t *testing.T) {
 		{
 			name: "failed stock update rolls back and moves on",
 			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin()
+				beginExpiry(mock, 1)
 				mock.ExpectQuery(claim).WithArgs(1).WillReturnRows(claimed("p1", 2))
 				mock.ExpectExec(release).WithArgs(2, "p1").WillReturnError(errors.New("db down"))
 				mock.ExpectRollback()
-				mock.ExpectBegin()
+				beginExpiry(mock, 2)
 				mock.ExpectQuery(claim).WithArgs(2).WillReturnRows(claimed("p2", 1))
 				mock.ExpectExec(release).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
 				mock.ExpectCommit()
@@ -636,15 +645,30 @@ func TestExpireReservations(t *testing.T) {
 		{
 			name: "failed claim and failed commit are logged",
 			setup: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin()
+				beginExpiry(mock, 1)
 				mock.ExpectQuery(claim).WithArgs(1).WillReturnError(errors.New("lock timeout"))
 				mock.ExpectRollback()
-				mock.ExpectBegin()
+				beginExpiry(mock, 2)
 				mock.ExpectQuery(claim).WithArgs(2).WillReturnRows(claimed("p2", 1))
 				mock.ExpectExec(release).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
 				mock.ExpectCommit().WillReturnError(errors.New("serialization failure"))
 			},
 			want: "reservation 2: serialization failure",
+		},
+		{
+			// No claim runs for reservation 1: sqlmock fails any statement
+			// not expected
+			name: "failed order lock rolls back and moves on",
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectExec(orderLock).WithArgs(1).WillReturnError(errors.New("deadlock detected"))
+				mock.ExpectRollback()
+				beginExpiry(mock, 2)
+				mock.ExpectQuery(claim).WithArgs(2).WillReturnRows(claimed("p2", 1))
+				mock.ExpectExec(release).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			},
+			want: "reservation 1: deadlock detected",
 		},
 	}
 	for _, tt := range tests {
@@ -701,13 +725,13 @@ func TestExpireReservationsQueryErrors(t *testing.T) {
 func TestExpireReservationsOnlyExpirable(t *testing.T) {
 	mock := mockDB(t)
 	mock.ExpectQuery(expiredList).WillReturnRows(orphans(1, 2))
-	mock.ExpectBegin()
+	beginExpiry(mock, 1)
 	mock.ExpectQuery(expiredClaim).WithArgs(1).
 		WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}).AddRow("p1", 2))
 	mock.ExpectExec(sqlText("UPDATE products SET reserved = GREATEST(reserved - $1, 0)")).WithArgs(2, "p1").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
-	mock.ExpectBegin()
+	beginExpiry(mock, 2)
 	mock.ExpectQuery(expiredClaim).WithArgs(2).WillReturnRows(sqlmock.NewRows([]string{"product_id", "quantity"}))
 	mock.ExpectRollback()
 	var logs bytes.Buffer
@@ -763,7 +787,7 @@ func TestExpireReservationsBackstop(t *testing.T) {
 			}
 			mock.ExpectQuery(expiredList).WillReturnRows(rows)
 			for _, r := range tt.listed {
-				mock.ExpectBegin()
+				beginExpiry(mock, r.id)
 				claim := sqlmock.NewRows([]string{"product_id", "quantity"})
 				if !r.claimed {
 					mock.ExpectQuery(expiredClaim).WithArgs(r.id).WillReturnRows(claim)

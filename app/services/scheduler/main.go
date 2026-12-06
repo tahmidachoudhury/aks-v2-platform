@@ -365,15 +365,33 @@ func expireReservations(ctx context.Context) {
 // active, so when two runs overlap, or inventory-service releases it first,
 // the stock is returned once. The claim checks expirable again, so a
 // reservation that stopped being expirable since the list, such as one whose
-// order was confirmed, is held. It reports whether this call returned the
-// stock. A cancelled ctx rolls the transaction back, leaving the reservation
-// active.
+// order was confirmed, is held.
+//
+// Before the claim it takes a share lock on the reservation's order row. A
+// missing order has no row to lock, which is fine. Under READ COMMITTED the
+// claim would otherwise miss a confirm that commits while the claim runs,
+// since its UPDATE rechecks only the reservations row. With the lock, an
+// order-service status change on that order either commits first, and the
+// claim's subquery, which takes its snapshot after the lock, sees it, or it
+// waits until this transaction ends. So a confirm racing the backstop either
+// keeps the reservation or lands after the expiry, like any confirm after
+// the backstop.
+//
+// It reports whether this call returned the stock. A cancelled ctx rolls the
+// transaction back, leaving the reservation active.
 func expireReservation(ctx context.Context, id int) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+
+	if _, err := tx.Exec(
+		`SELECT 1 FROM orders WHERE id = (SELECT order_id FROM reservations WHERE id = $1) FOR SHARE`,
+		id,
+	); err != nil {
+		return false, err
+	}
 
 	var productID string
 	var quantity int
