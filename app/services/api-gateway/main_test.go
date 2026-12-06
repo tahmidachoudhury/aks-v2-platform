@@ -91,9 +91,12 @@ func routeAllTo(t *testing.T, backendURL string) {
 	for _, v := range []string{"ORDER_SERVICE_URL", "INVENTORY_SERVICE_URL", "PAYMENT_SERVICE_URL", "NOTIFICATION_SERVICE_URL", "SHIPPING_SERVICE_URL"} {
 		t.Setenv(v, backendURL)
 	}
-	orig := routes
+	origRoutes, origProxies, origUpstream := routes, proxies, upstream
+	t.Cleanup(func() { routes, proxies, upstream = origRoutes, origProxies, origUpstream })
 	routes = newRoutes(backendURL)
-	t.Cleanup(func() { routes = orig })
+	if _, err := newMux(backendURL); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // The settings main exits without, as key=value
@@ -388,8 +391,65 @@ func TestHandleProxyUpstreamDown(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+validToken(t))
 	rec := httptest.NewRecorder()
 	handleProxy(rec, req)
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("status = %d, want 502", rec.Code)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"service unavailable"`) {
+		t.Errorf("got %d %s, want 502 service unavailable", rec.Code, rec.Body)
+	}
+}
+
+// #254: a backend at zero pods drops the connect rather than refusing it.
+// The gateway gives up after dialTimeout and answers 502 itself, instead of
+// waiting out Go's default 30 s dial and its own write deadline.
+func TestHandleProxyBackendUnreachable(t *testing.T) {
+	// 198.18.0.0/15 is for benchmarking and routes nowhere, so a connect to
+	// it hangs on most networks. Skip on one that refuses it at once.
+	const blackhole = "198.18.0.254:80"
+	var netErr net.Error
+	if c, err := net.DialTimeout("tcp", blackhole, 200*time.Millisecond); err == nil {
+		c.Close()
+		t.Skipf("%s accepted a connection here", blackhole)
+	} else if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Skipf("%s does not hang here: %v", blackhole, err)
+	}
+	routeAllTo(t, "http://"+blackhole)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/payments/charge", nil)
+	req.Header.Set("Authorization", "Bearer "+validToken(t))
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	handleProxy(rec, req)
+	took := time.Since(start)
+
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"service unavailable"`) {
+		t.Errorf("got %d %s, want 502 service unavailable", rec.Code, rec.Body)
+	}
+	if took > dialTimeout+2*time.Second {
+		t.Errorf("took %s, want about %s", took.Round(time.Millisecond), dialTimeout)
+	}
+}
+
+// #254: the proxy gives up on a backend in time for its 502 to get out
+// before the server's write deadline drops the connection. This covers the
+// dial even where TestHandleProxyBackendUnreachable skips.
+func TestProxyTimeouts(t *testing.T) {
+	dial, header := dialer.Timeout, newTransport().ResponseHeaderTimeout
+	if dial <= 0 || dial > 5*time.Second {
+		t.Errorf("dial timeout = %s, want a few seconds", dial)
+	}
+	if header <= 0 || dial+header >= writeTimeout {
+		t.Errorf("dial %s plus header wait %s does not fit in the %s write deadline", dial, header, writeTimeout)
+	}
+}
+
+// #254: each route gets one proxy, built once, and all share one transport.
+func TestProxiesShareTransport(t *testing.T) {
+	routeAllTo(t, fakeBackend(t).URL)
+	if len(proxies) != len(routes) {
+		t.Fatalf("%d proxies for %d routes", len(proxies), len(routes))
+	}
+	for prefix, p := range proxies {
+		if p.Transport != upstream {
+			t.Errorf("route %s does not use the shared transport", prefix)
+		}
 	}
 }
 
