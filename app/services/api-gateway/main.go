@@ -219,12 +219,16 @@ func newMux(dashboardURL string) (*http.ServeMux, error) {
 	return mux, nil
 }
 
+// dialer opens the proxy's connections to the backends. Its Timeout covers
+// the DNS lookup as well as the connect.
+var dialer = &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+
 // newTransport is Go's default transport with a short dial and a bound on
 // the wait for a backend's response headers, so the gateway answers 502
 // itself when a backend is gone or hung.
 func newTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.DialContext = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
+	t.DialContext = dialer.DialContext
 	t.ResponseHeaderTimeout = responseHeaderTimeout
 	return t
 }

@@ -428,13 +428,15 @@ func TestHandleProxyBackendUnreachable(t *testing.T) {
 }
 
 // #254: the proxy gives up on a backend in time for its 502 to get out
-// before the server's write deadline drops the connection.
+// before the server's write deadline drops the connection. This covers the
+// dial even where TestHandleProxyBackendUnreachable skips.
 func TestProxyTimeouts(t *testing.T) {
-	if dialTimeout+responseHeaderTimeout >= writeTimeout {
-		t.Errorf("dial %s plus header wait %s does not fit in the %s write deadline", dialTimeout, responseHeaderTimeout, writeTimeout)
+	dial, header := dialer.Timeout, newTransport().ResponseHeaderTimeout
+	if dial <= 0 || dial > 5*time.Second {
+		t.Errorf("dial timeout = %s, want a few seconds", dial)
 	}
-	if got := newTransport().ResponseHeaderTimeout; got != responseHeaderTimeout {
-		t.Errorf("ResponseHeaderTimeout = %s, want %s", got, responseHeaderTimeout)
+	if header <= 0 || dial+header >= writeTimeout {
+		t.Errorf("dial %s plus header wait %s does not fit in the %s write deadline", dial, header, writeTimeout)
 	}
 }
 
