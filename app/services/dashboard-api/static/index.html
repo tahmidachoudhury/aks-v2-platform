@@ -71,7 +71,7 @@
 </head>
 <body>
     <div class="container">
-        <h1>Order Fulfillment Platform <span class="refresh" onclick="refreshAll()">refresh</span></h1>
+        <h1>Order Fulfillment Platform <span class="refresh" onclick="refresh()">refresh</span></h1>
 
         <!-- Shown while there is no admin token. The password never leaves this page except to /auth/login. -->
         <div class="section" id="login" hidden>
@@ -262,20 +262,41 @@
             return token ? fetch(API + path, { ...opts, headers: headers() }) : r;
         }
 
+        // Each toast shows for 3 s. A new one restarts the clock, so the
+        // previous toast's timer cannot hide it early.
+        let toastTimer;
         function toast(msg, error) {
             const t = document.getElementById('toast');
             t.textContent = msg;
             t.className = error ? 'error' : '';
             t.style.display = 'block';
-            setTimeout(() => t.style.display = 'none', 3000);
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => t.style.display = 'none', 3000);
         }
+
+        // GET an /api/* path and return its JSON. Any status but 2xx throws with
+        // the server's message, such as the gateway's "rate limit exceeded", so
+        // the caller keeps what it last showed rather than drawing empty tables.
+        async function getJSON(path) {
+            const r = await api(path);
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
+            return d;
+        }
+
+        function loadFailed(what, e) {
+            toast(`Could not load ${what}: ${e.message}`, true);
+        }
+
+        let openTab = 'orders';
 
         function showTab(name) {
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
             event.target.classList.add('active');
             document.getElementById('panel-' + name).classList.add('active');
-            refreshAll();
+            openTab = name;
+            refresh();
         }
 
         // Every value from the server goes into innerHTML through esc, so a
@@ -299,8 +320,7 @@
         // --- Stats ---
         async function loadStats() {
             try {
-                const r = await api('/api/dashboard/summary');
-                const d = await r.json();
+                const d = await getJSON('/api/dashboard/summary');
                 document.getElementById('stats').innerHTML = `
                     <div class="card"><div class="card-label">Total Orders</div><div class="card-value blue">${esc(d.orders?.total || 0)}</div></div>
                     <div class="card"><div class="card-label">Today's Orders</div><div class="card-value green">${esc(d.orders?.today || 0)}</div></div>
@@ -308,14 +328,13 @@
                     <div class="card"><div class="card-label">Low Stock Alerts</div><div class="card-value ${d.inventory?.low_stock > 0 ? 'red' : 'green'}">${esc(d.inventory?.low_stock || 0)}</div></div>
                     <div class="card"><div class="card-label">Active Shipments</div><div class="card-value orange">${esc(d.shipping?.active_shipments || 0)}</div></div>
                 `;
-            } catch(e) { console.error('Stats error', e); }
+            } catch(e) { loadFailed('stats', e); }
         }
 
         // --- Orders ---
         async function loadOrders() {
             try {
-                const r = await api('/api/orders/');
-                const orders = await r.json();
+                const orders = await getJSON('/api/orders/');
                 const tbody = document.getElementById('orders-table');
                 if (!orders || !orders.length) { tbody.innerHTML = '<tr><td colspan="7" style="color:#8b949e">No orders yet</td></tr>'; return; }
                 tbody.innerHTML = orders.map(o => {
@@ -334,7 +353,7 @@
                     }
                     return `<tr><td>${esc(o.id)}</td><td>${esc(o.customer_id)}</td><td>${itemStr}</td><td>${money(o.total)}</td><td>${badge(o.status)}</td><td>${ts(o.created_at)}</td><td>${actions}</td></tr>`;
                 }).join('');
-            } catch(e) { console.error('Orders error', e); }
+            } catch(e) { loadFailed('orders', e); }
         }
 
         async function createOrder() {
@@ -349,7 +368,7 @@
                     body: JSON.stringify({ items: [{ product_id: product, quantity: qty, price: price }] })
                 });
                 const d = await r.json();
-                if (r.ok) { toast('Order #' + d.id + ' created'); refreshAll(); }
+                if (r.ok) { toast('Order #' + d.id + ' created'); refresh(); }
                 else { toast(d.error || 'Failed', true); }
             } catch(e) { toast('Error creating order', true); }
         }
@@ -360,7 +379,7 @@
                     method: 'PUT',
                     body: JSON.stringify({ order_id: id, new_status: status })
                 });
-                if (r.ok) { toast(`Order #${id} -> ${status}`); refreshAll(); }
+                if (r.ok) { toast(`Order #${id} -> ${status}`); refresh(); }
                 else { const d = await r.json(); toast(d.error || 'Failed', true); }
             } catch(e) { toast('Error updating order', true); }
         }
@@ -368,8 +387,7 @@
         // --- Inventory ---
         async function loadInventory() {
             try {
-                const r = await api('/api/inventory/products');
-                const products = await r.json();
+                const products = await getJSON('/api/inventory/products');
                 const tbody = document.getElementById('inventory-table');
                 if (!products || !products.length) { tbody.innerHTML = '<tr><td colspan="7" style="color:#8b949e">No products yet</td></tr>'; return; }
                 tbody.innerHTML = products.map(p => {
@@ -377,7 +395,7 @@
                     const color = avail < 10 ? 'color:#f85149' : '';
                     return `<tr><td>${esc(p.id)}</td><td>${esc(p.name)}</td><td>${esc(p.sku)}</td><td>${money(p.price)}</td><td>${esc(p.stock)}</td><td>${esc(p.reserved)}</td><td style="${color}">${esc(avail)}</td></tr>`;
                 }).join('');
-            } catch(e) { console.error('Inventory error', e); }
+            } catch(e) { loadFailed('products', e); }
         }
 
         async function addProduct() {
@@ -394,7 +412,7 @@
                     method: 'POST',
                     body: JSON.stringify(data)
                 });
-                if (r.ok) { toast('Product added'); refreshAll(); }
+                if (r.ok) { toast('Product added'); refresh(); }
                 else { const d = await r.json(); toast(d.error || 'Failed', true); }
             } catch(e) { toast('Error adding product', true); }
         }
@@ -402,8 +420,7 @@
         // --- Payments ---
         async function loadPayments() {
             try {
-                const r = await api('/api/dashboard/revenue');
-                const d = await r.json();
+                const d = await getJSON('/api/dashboard/revenue');
                 document.getElementById('revenue-info').innerHTML = `
                     <div class="grid">
                         <div class="card"><div class="card-label">Total Revenue</div><div class="card-value green">${money(d.total)}</div></div>
@@ -411,54 +428,52 @@
                         <div class="card"><div class="card-label">Net</div><div class="card-value blue">${money(d.net)}</div></div>
                     </div>
                 `;
-            } catch(e) {}
+            } catch(e) { loadFailed('revenue', e); }
 
             try {
-                const r = await api('/api/payments/ledger');
-                const entries = await r.json();
+                const entries = await getJSON('/api/payments/ledger');
                 const tbody = document.getElementById('ledger-table');
                 if (!entries || !entries.length) { tbody.innerHTML = '<tr><td colspan="6" style="color:#8b949e">No entries</td></tr>'; return; }
                 tbody.innerHTML = entries.map(e => 
                     `<tr><td style="font-size:0.75rem">${esc(e.payment_id)}</td><td>${badge(e.entry_type)}</td><td>${e.debit > 0 ? money(e.debit) : '-'}</td><td>${e.credit > 0 ? money(e.credit) : '-'}</td><td>${esc(e.description)}</td><td>${ts(e.created_at)}</td></tr>`
                 ).join('');
-            } catch(e) {}
+            } catch(e) { loadFailed('ledger', e); }
         }
 
         // --- Shipping ---
         async function loadShipping() {
+            // No early return: the overview below loads whether or not there are shipments
             try {
-                const r = await api('/api/shipping/shipments');
-                const shipments = await r.json();
+                const shipments = await getJSON('/api/shipping/shipments');
                 const tbody = document.getElementById('shipping-table');
-                if (!shipments || !shipments.length) { tbody.innerHTML = '<tr><td colspan="6" style="color:#8b949e">No shipments</td></tr>'; return; }
-                tbody.innerHTML = shipments.map(s =>
-                    `<tr><td>${esc(s.id)}</td><td>${esc(s.order_id)}</td><td>${esc(s.carrier)}</td><td>${esc(s.tracking_number || '-')}</td><td>${badge(s.status)}</td><td>${esc(s.recipient_name)}</td></tr>`
-                ).join('');
-            } catch(e) {}
+                tbody.innerHTML = shipments && shipments.length
+                    ? shipments.map(s =>
+                        `<tr><td>${esc(s.id)}</td><td>${esc(s.order_id)}</td><td>${esc(s.carrier)}</td><td>${esc(s.tracking_number || '-')}</td><td>${badge(s.status)}</td><td>${esc(s.recipient_name)}</td></tr>`
+                    ).join('')
+                    : '<tr><td colspan="6" style="color:#8b949e">No shipments</td></tr>';
+            } catch(e) { loadFailed('shipments', e); }
 
             try {
-                const r = await api('/api/dashboard/shipping/overview');
-                const d = await r.json();
+                const d = await getJSON('/api/dashboard/shipping/overview');
                 const statuses = Object.entries(d.by_status || {}).map(([k,v]) => `${badge(k)} ${esc(v)}`).join('&nbsp;&nbsp;');
                 const carriers = Object.entries(d.by_carrier || {}).map(([k,v]) => `${esc(k)}: ${esc(v)}`).join(', ');
                 document.getElementById('shipping-overview').innerHTML = `
                     <p style="margin-bottom:8px">${statuses || 'No shipments'}</p>
                     <p style="color:#8b949e;font-size:0.85rem">Carriers: ${carriers || '-'} | Avg delivery: ${Number(d.avg_delivery_hours || 0).toFixed(1)}h</p>
                 `;
-            } catch(e) {}
+            } catch(e) { loadFailed('shipping overview', e); }
         }
 
         // --- Notifications ---
         async function loadNotifications() {
             try {
-                const r = await api('/api/notifications/history');
-                const notifs = await r.json();
+                const notifs = await getJSON('/api/notifications/history');
                 const tbody = document.getElementById('notif-table');
                 if (!notifs || !notifs.length) { tbody.innerHTML = '<tr><td colspan="6" style="color:#8b949e">No notifications</td></tr>'; return; }
                 tbody.innerHTML = notifs.map(n =>
                     `<tr><td>${esc(n.id)}</td><td>${esc(n.recipient)}</td><td>${esc(n.channel)}</td><td>${esc(n.template)}</td><td>${badge(n.status)}</td><td>${ts(n.sent_at || n.created_at)}</td></tr>`
                 ).join('');
-            } catch(e) {}
+            } catch(e) { loadFailed('notifications', e); }
         }
 
         // --- Services ---
@@ -473,39 +488,50 @@
                 { name: 'dashboard-api', url: '/api/dashboard/healthz' },
             ];
 
+            // Built once, so each probe updates its own dot and the last known
+            // state stays while the gateway rate limits the probes
             const grid = document.getElementById('services-grid');
-            grid.innerHTML = services.map(s => 
-                `<div class="service-card" id="svc-${s.name}"><span class="service-name">${s.name}</span><span class="dot dot-grey"></span></div>`
-            ).join('');
+            if (!grid.children.length) {
+                grid.innerHTML = services.map(s =>
+                    `<div class="service-card" id="svc-${s.name}"><span class="service-name">${s.name}</span><span class="dot dot-grey"></span></div>`
+                ).join('');
+            }
 
             for (const s of services) {
+                const dot = document.querySelector(`#svc-${s.name} .dot`);
                 try {
                     const r = await fetch(API + s.url, { signal: AbortSignal.timeout(3000) });
+                    // A 429 says nothing about the service, and the rest would get one too
+                    if (r.status === 429) { loadFailed('service health', new Error('rate limit exceeded')); return; }
                     const d = await r.json();
-                    const el = document.getElementById('svc-' + s.name);
-                    const dot = el.querySelector('.dot');
                     dot.className = d.status === 'ok' ? 'dot dot-green' : 'dot dot-red';
                 } catch(e) {
-                    const el = document.getElementById('svc-' + s.name);
-                    if (el) el.querySelector('.dot').className = 'dot dot-red';
+                    dot.className = 'dot dot-red';
                 }
             }
         }
 
         // --- Refresh ---
-        function refreshAll() {
+        const panelLoaders = {
+            orders: loadOrders, inventory: loadInventory, payments: loadPayments,
+            shipping: loadShipping, notifications: loadNotifications, services: loadServices,
+        };
+
+        // The stats and the open tab only. The other panels are hidden, and
+        // loading them all every 10 s took 14 of the gateway's 100 requests a
+        // minute per IP each time (#253).
+        function refresh() {
             loadStats();
-            loadOrders();
-            loadInventory();
-            loadPayments();
-            loadShipping();
-            loadNotifications();
-            loadServices();
+            panelLoaders[openTab]();
         }
 
-        // Auto-refresh every 10s while there is a token
-        loggedIn.then(refreshAll);
-        setInterval(() => { if (token) refreshAll(); }, 10000);
+        // Every 15 s while the page is visible, and at once when a hidden tab
+        // comes back. A hidden tab sends nothing. The Services tab is the
+        // busiest at 7 requests a refresh: about 28 a minute, up to about 35
+        // with a click or a tab coming back.
+        loggedIn.then(refresh);
+        setInterval(() => { if (token && !document.hidden) refresh(); }, 15000);
+        document.addEventListener('visibilitychange', () => { if (token && !document.hidden) refresh(); });
     </script>
 </body>
 </html>
