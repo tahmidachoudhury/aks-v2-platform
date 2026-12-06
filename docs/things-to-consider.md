@@ -16,7 +16,7 @@ Evidence: in [P9-06](drills.md#p9-06-test-dead-lettering-after-repeated-failures
 
 ## payment-service goes down for two minutes
 
-Today, no order is lost. Nothing on the order path calls payment-service yet, since the worker's handlers only log. Orders are created, and the worker takes their events from the queue and logs them. Callers of payment-service itself fail. The gateway's proxy uses Go's default 30 s dial timeout, so a call hangs for about 30 s, then Traefik answers 502.
+Today, no order is lost. Nothing on the order path calls payment-service yet, since the worker's handlers only log. Orders are created, and the worker takes their events from the queue and logs them. Callers of payment-service itself fail. In P9-07 they hung: the gateway's proxy had no dial timeout of its own, so it waited out Go's default 30 s, and Traefik answered 502 after 31 s. [#254](https://github.com/tahmidachoudhury/aks-v2-platform/issues/254) gives the proxy a 3 s dial timeout, so once it merges the gateway answers its own 502 within about 3 s.
 
 Evidence: in [P9-07](drills.md#p9-07-test-payment-service-outage-behaviour), with payment-service at zero for 138 s, `POST /api/orders/` returned 201 in every round and order 748 reached `delivered`. Ledger and charge calls timed out at the client's 5 s limit. They worked again 8 s after the scale-up, and every completed payment had its two ledger rows.
 
