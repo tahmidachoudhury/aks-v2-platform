@@ -311,6 +311,16 @@ func TestHandleProducts(t *testing.T) {
 		{name: "create with dot id", method: http.MethodPost, body: `{"id":".","name":"Mug","sku":"MUG-1"}`, want: http.StatusBadRequest},
 		{name: "create with dot-dot id", method: http.MethodPost, body: `{"id":"..","name":"Mug","sku":"MUG-1"}`, want: http.StatusBadRequest},
 		{name: "create with slash in id", method: http.MethodPost, body: `{"id":"a/b","name":"Mug","sku":"MUG-1"}`, want: http.StatusBadRequest},
+		// #182: a negative price or stock is refused before any SQL. Zero is allowed.
+		{name: "create with negative price", method: http.MethodPost, body: `{"id":"p1","name":"Mug","sku":"MUG-1","price":-0.01,"stock":10}`, want: http.StatusBadRequest},
+		{name: "create with negative stock", method: http.MethodPost, body: `{"id":"p1","name":"Mug","sku":"MUG-1","price":8.5,"stock":-1}`, want: http.StatusBadRequest},
+		{
+			name: "create with zero price and stock", method: http.MethodPost, body: `{"id":"p1","name":"Mug","sku":"MUG-1","price":0,"stock":0}`, want: http.StatusCreated,
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectExec(sqlText("INSERT INTO products")).WithArgs("p1", "Mug", "MUG-1", 0.0, 0).
+					WillReturnResult(sqlmock.NewResult(1, 1))
+			},
+		},
 		{
 			name: "create trims id, name and sku", method: http.MethodPost, body: `{"id":" p1 ","name":" Mug\t","sku":"\tMUG-1 ","price":8.5,"stock":10}`, want: http.StatusCreated,
 			setup: func(mock sqlmock.Sqlmock) {
