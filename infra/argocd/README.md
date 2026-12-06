@@ -34,7 +34,7 @@ Every pod meets `restricted`: non-root, the RuntimeDefault seccomp profile, no p
 
 ## Signing in to the cluster
 
-The cluster has local accounts disabled. The kubernetes and helm providers use `exec` with `kubelogin get-token --login azurecli`, so they sign in as your `az login`. The `azurerm_kubernetes_cluster` data source gives the API server address and CA, with no credential. This root pins azurerm `~> 5.15`: 4.81's data source panics on a cluster with Node Auto Provisioning ([terraform-provider-azurerm#33604](https://github.com/hashicorp/terraform-provider-azurerm/issues/33604)). It only reads with azurerm, so persistent and platform stay on 4.81 for now. You need `kubelogin` on your PATH and AKS RBAC Cluster Admin, which platform grants to `operator_object_ids`.
+The cluster has local accounts disabled. The kubernetes and helm providers use `exec` with `kubelogin get-token --login azurecli`, so they sign in as your `az login`. The `azurerm_kubernetes_cluster` data source gives the API server address and CA, with no credential. This root pins azurerm `~> 5.15`, like every root: 4.x's data source panics on a cluster with Node Auto Provisioning ([terraform-provider-azurerm#33604](https://github.com/hashicorp/terraform-provider-azurerm/issues/33604)). You need `kubelogin` on your PATH and AKS RBAC Cluster Admin, which platform grants to `operator_object_ids`.
 
 ## Values from Azure
 

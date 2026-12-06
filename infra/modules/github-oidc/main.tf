@@ -102,10 +102,10 @@ data "azurerm_role_definition" "assignable" {
 }
 
 locals {
-  # role_definition_id is the full resource ID. GuidEquals wants the bare
-  # GUID, its last segment.
+  # Looked up by name, role_definition_id is the bare GUID that GuidEquals
+  # wants (azurerm 5.x; 4.x gave the full resource ID).
   assignable_role_guids = join(", ", sort([
-    for r in data.azurerm_role_definition.assignable : basename(r.role_definition_id)
+    for r in data.azurerm_role_definition.assignable : r.role_definition_id
   ]))
 
   operator_guids = join(", ", sort(var.operator_object_ids))
