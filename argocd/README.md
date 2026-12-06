@@ -1,6 +1,6 @@
 # argocd
 
-**TL;DR:** Argo CD deploys everything in the cluster from this repo, as an app of apps. `make up` applies [`infra/argocd`](../infra/argocd/README.md), which installs Argo CD and one root Application. The root renders the Helm chart in [`apps/`](apps), which holds 23 child Applications: one per platform component, one for data, one each for backup and migrations, and one per service. Sync waves bring them up in order, and the root waits for each wave to turn Healthy before the next. Every Application syncs automatically with prune and selfHeal, except that data never prunes. OpenTofu passes values that must stay out of this public repo, such as client IDs, as Helm values on the root. The UI is reached with `kubectl port-forward` only. To roll back one service, revert its tag bump in Git. The runbook is in [Rollback](#rollback).
+**TL;DR:** Argo CD deploys everything in the cluster from this repo, as an app of apps. `make up` applies [`infra/argocd`](../infra/argocd/README.md), which installs Argo CD and one root Application. The root renders the Helm chart in [`apps/`](apps), which holds 23 child Applications: one per platform component, one for data, one each for backup and migrations, and one per service. Sync waves bring them up in order, and the root waits for each wave to turn Healthy before the next. Every Application syncs automatically with prune and selfHeal, except that data never prunes. OpenTofu passes values that must stay out of this public repo, such as client IDs, as Helm values on the root. The UI is reached with `kubectl port-forward` only. To roll back one service, revert its tag bump in Git, then revert or fix the source change behind it. The runbook is in [Rollback](#rollback).
 
 Filled by P7-01 (#73) to P7-06 (#78).
 
@@ -222,6 +222,8 @@ Each service is its own Application, so a rollback touches none of the other eig
    git log --oneline -3 -- app/services/<service>
    git revert <commit>
    ```
+
+   The ruleset merges pull requests with merge commits, so to revert a pull request of several commits in one go, revert its merge commit with `git revert -m 1 <merge commit>`.
 
    Its merge is itself a change to the folder, so `app.yml` builds and pushes a fixed image, and the bump pull request deploys it with no manual step. P9-05 did this with [#246](https://github.com/tahmidachoudhury/aks-v2-platform/pull/246) and its bump [#247](https://github.com/tahmidachoudhury/aks-v2-platform/pull/247) ([Clean-up](../docs/drills.md#clean-up)).
 
