@@ -112,7 +112,7 @@ _Written under P10-06 (#102)._
 
 ## Observability
 
-An OpenTelemetry Collector sends metrics and traces to New Relic. They were measured at about 97 MB an hour on 4 December 2026, before P11-02 added about 5, or about 21 GB a month at the cluster's working hours. Monthly cost at that volume, with prices checked on 6 December 2026:
+An OpenTelemetry Collector sends metrics and traces to New Relic. They were measured at about 97 MB an hour (about 21 GB a month at working hours) on 4 December 2026, before P11-02 added about 5 MB an hour. Monthly cost at that volume, with prices checked on 6 December 2026:
 
 | Option | One engineer | Team of five | Retention | Lock-in |
 | --- | --- | --- | --- | --- |
