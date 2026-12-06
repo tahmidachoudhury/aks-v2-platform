@@ -76,19 +76,19 @@ To upgrade ESO, read the chart's release notes for CRD changes first. Then chang
 This needs a live cluster. It syncs `jwt-secret` into a Secret in `apps` and compares the exact bytes with the vault without printing either value:
 
 ```bash
-kubectl apply -k k8s/external-secrets/test
-kubectl -n apps wait externalsecret/eso-smoke-test --for=condition=Ready --timeout=2m
+kubectl --context aks-v2-platform apply -k k8s/external-secrets/test
+kubectl --context aks-v2-platform -n apps wait externalsecret/eso-smoke-test --for=condition=Ready --timeout=2m
 
 SUB=$(awk -F'"' '/^[[:space:]]*subscription_id[[:space:]]*=/ {print $2; exit}' infra/persistent/terraform.tfvars)
 VAULT=$(tofu -chdir=infra/persistent output -raw key_vault_name)
-diff <(kubectl -n apps get secret eso-smoke-test -o jsonpath='{.data.value}' | base64 -d | shasum -a 256) \
+diff <(kubectl --context aks-v2-platform -n apps get secret eso-smoke-test -o jsonpath='{.data.value}' | base64 -d | shasum -a 256) \
      <(az keyvault secret show --subscription "$SUB" --vault-name "$VAULT" -n jwt-secret -o json | jq -j .value | shasum -a 256) \
   && echo "match"
 
-kubectl delete -k k8s/external-secrets/test
+kubectl --context aks-v2-platform delete -k k8s/external-secrets/test
 ```
 
-`match` means ESO read the vault as `id-external-secrets` with no secret mounted, which also proves P3-18 (#44) for ESO. The `az` call uses the public endpoint, so run it from an IP the vault firewall allows. It names the persistent root's subscription, which holds the vault, so it works whatever your `az` default is. If the ExternalSecret isn't ready, run `kubectl -n apps describe externalsecret eso-smoke-test`. Then check the controller's logs (`kubectl -n platform logs deploy/external-secrets`) for the Key Vault error.
+`match` means ESO read the vault as `id-external-secrets` with no secret mounted, which also proves P3-18 (#44) for ESO. The `az` call uses the public endpoint, so run it from an IP the vault firewall allows. It names the persistent root's subscription, which holds the vault, so it works whatever your `az` default is. If the ExternalSecret isn't ready, run `kubectl --context aks-v2-platform -n apps describe externalsecret eso-smoke-test`. Then check the controller's logs (`kubectl --context aks-v2-platform -n platform logs deploy/external-secrets`) for the Key Vault error.
 
 The test uses `jwt-secret` because it is the cheapest secret to rotate if the copy is left behind. A new value only signs users out.
 
