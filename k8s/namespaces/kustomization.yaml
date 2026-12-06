@@ -9,3 +9,4 @@ resources:
   - quota-platform.yaml
   - networkpolicy-apps.yaml
   - networkpolicy-data.yaml
+  - networkpolicy-platform.yaml

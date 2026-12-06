@@ -42,8 +42,8 @@ spec:
 # platform, on OTLP gRPC 4317 and OTLP HTTP 4318 (P11-05). One policy for
 # the nine, as allow-dns is for every pod: the rule is the same for each,
 # and app.kubernetes.io/part-of picks the nine services and nothing else
-# (k8s/apps/components/service). The collector's side needs no rule, since
-# platform has no default deny.
+# (k8s/apps/components/service). The collector's side is the otel-cluster
+# policy in networkpolicy-platform.yaml.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -317,7 +317,7 @@ The other side of each pair is in the same place: Postgres and Redis allow their
 - **The solver.** cert-manager starts HTTP-01 solver pods in the Ingress's namespace, `apps`. Without the solver rule, default-deny drops Let's Encrypt's challenge at the pod and no certificate is ever issued.
 - **The worker** calls no service today: its handlers only log. When they start calling services, add an egress rule here and an ingress rule on each service it calls.
 - **Labels are the boundary.** A pod labelled `app.kubernetes.io/name: api-gateway` gets the gateway's access. Only those who can create pods in `apps` can do that, so RBAC on pod creation is the control that backs this up.
-- **`platform` has no policies yet.** Traefik, cert-manager, ExternalDNS, External Secrets, Reloader, KEDA and the OpenTelemetry Collector talk freely. Adding default deny there is a follow-up.
+- **`platform` has its own default deny** ([namespaces](../namespaces/README.md#platform)). Its side of these pairs is there: Traefik out to the gateway and the solver, and the cluster collector in from the nine services.
 - **The collector rule is shared.** Every service gets the same egress to the collector for P11-05's traces and metrics, so it is one policy beside `allow-dns`, not a rule in each base ([otel-collector](../otel-collector/README.md#networkpolicies)).
 
 Kubelet probes come from the node, not a pod. Cilium lets a node reach its own pods by default (`allow-localhost`), so default deny leaves the probes working. The live checks below confirm it, since every pod would go unready if it didn't.
