@@ -262,12 +262,16 @@
             return token ? fetch(API + path, { ...opts, headers: headers() }) : r;
         }
 
+        // Each toast shows for 3 s. A new one restarts the clock, so the
+        // previous toast's timer cannot hide it early.
+        let toastTimer;
         function toast(msg, error) {
             const t = document.getElementById('toast');
             t.textContent = msg;
             t.className = error ? 'error' : '';
             t.style.display = 'block';
-            setTimeout(() => t.style.display = 'none', 3000);
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => t.style.display = 'none', 3000);
         }
 
         // GET an /api/* path and return its JSON. Any status but 2xx throws with
@@ -522,8 +526,9 @@
         }
 
         // Every 15 s while the page is visible, and at once when a hidden tab
-        // comes back. A hidden tab sends nothing. At most 7 requests a refresh
-        // (the Services tab), so one tab stays under 30 a minute.
+        // comes back. A hidden tab sends nothing. The Services tab is the
+        // busiest at 7 requests a refresh: about 28 a minute, up to about 35
+        // with a click or a tab coming back.
         loggedIn.then(refresh);
         setInterval(() => { if (token && !document.hidden) refresh(); }, 15000);
         document.addEventListener('visibilitychange', () => { if (token && !document.hidden) refresh(); });
