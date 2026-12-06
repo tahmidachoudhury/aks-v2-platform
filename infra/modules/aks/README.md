@@ -107,7 +107,7 @@ node_provisioning_profile {
 }
 ```
 
-- `mode = "Auto"` turns NAP on. It is the azurerm 4.81 argument for the AKS `nodeProvisioningProfile.mode` field.
+- `mode = "Auto"` turns NAP on. It is the azurerm argument for the AKS `nodeProvisioningProfile.mode` field.
 - `default_node_pools = "None"` stops AKS creating its `default` and `system-surge` NodePools. Ours are in [`k8s/node-pools`](../../../k8s/node-pools/README.md), with the quota limits these defaults don't have. The system pool only takes critical add-ons, so until a NodePool exists nothing else can schedule. Argo CD's Helm values tolerate `CriticalAddonsOnly`, so it starts on the system pool and applies the NodePools first, at wave 0 ([argocd](../../../argocd/README.md#how-the-cluster-comes-up)).
 
 NAP needs the following, and this cluster meets each one:
