@@ -246,7 +246,7 @@ Product catalogue and stock reservations.
 | Method | Path                 | Purpose                                                                                            |
 | ------ | -------------------- | -------------------------------------------------------------------------------------------------- |
 | GET    | `/products`          | List up to 100 products by name, with available stock                                              |
-| POST   | `/products`          | Create a product. Admin only. `id`, `name` and `sku` are required and trimmed, and `id` cannot contain `/` or be `.` or `..`. A create that breaks either rule gets 400 |
+| POST   | `/products`          | Create a product. Admin only. `id`, `name` and `sku` are required and trimmed, and `id` cannot contain `/` or be `.` or `..`. A create that breaks either rule gets 400. A duplicate `id` or `sku` gets 409, and a value the schema rejects, such as one too long or out of range, gets 400. The database's error text goes to the log, never the response |
 | Any    | `/products/{id}`     | Get one product                                                                                    |
 | POST   | `/reserve`           | Reserve stock for an order in one transaction with row locks. Reservations expire after 15 minutes. Admin and service only |
 | POST   | `/release`           | Release an order's active reservations. It marks them `released` with a conditional UPDATE before returning their stock, so a reservation the scheduler expires at the same time is returned once. Admin and service only |
