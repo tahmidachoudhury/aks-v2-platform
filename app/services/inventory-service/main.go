@@ -172,12 +172,20 @@ func handleProducts(w http.ResponseWriter, r *http.Request) {
 		}
 		defer rows.Close()
 
+		// A failed scan or a dropped connection must not pass for a short list
 		products := []Product{}
 		for rows.Next() {
 			var p Product
-			rows.Scan(&p.ID, &p.Name, &p.SKU, &p.Price, &p.Stock, &p.Reserved, &p.CreatedAt, &p.UpdatedAt)
+			if err := rows.Scan(&p.ID, &p.Name, &p.SKU, &p.Price, &p.Stock, &p.Reserved, &p.CreatedAt, &p.UpdatedAt); err != nil {
+				httpError(w, "scan failed", http.StatusInternalServerError)
+				return
+			}
 			p.Available = p.Stock - p.Reserved
 			products = append(products, p)
+		}
+		if err := rows.Err(); err != nil {
+			httpError(w, "iteration failed", http.StatusInternalServerError)
+			return
 		}
 
 		w.Header().Set("Content-Type", "application/json")

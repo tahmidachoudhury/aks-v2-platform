@@ -272,6 +272,25 @@ func TestHandleProducts(t *testing.T) {
 				mock.ExpectQuery(sqlText("FROM products")).WillReturnError(errors.New("db down"))
 			},
 		},
+		// #183: a row that does not scan, or a connection that drops mid-list,
+		// is a 500, not a 200 with a blank or short list
+		{
+			name: "list scan fails", method: http.MethodGet, want: http.StatusInternalServerError,
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(sqlText("FROM products ORDER BY name")).WillReturnRows(
+					sqlmock.NewRows(productColumns).AddRow("p1", "Mug", "MUG-1", 8.5, "ten", 4, "t", "t"))
+			},
+		},
+		{
+			name: "list breaks off", method: http.MethodGet, want: http.StatusInternalServerError,
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(sqlText("FROM products ORDER BY name")).WillReturnRows(
+					sqlmock.NewRows(productColumns).
+						AddRow("p1", "Mug", "MUG-1", 8.5, 10, 4, "t", "t").
+						AddRow("p2", "Pen", "PEN-1", 1.5, 50, 0, "t", "t").
+						RowError(1, errors.New("connection reset")))
+			},
+		},
 		{name: "create with invalid json", method: http.MethodPost, body: `{`, want: http.StatusBadRequest},
 		{
 			name: "create", method: http.MethodPost, body: `{"id":"p1","name":"Mug","sku":"MUG-1","price":8.5,"stock":10}`, want: http.StatusCreated,
