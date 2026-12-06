@@ -105,8 +105,8 @@ job page. The second starts the apply, which plans again and stops unless its ac
 reviewed plan. Both jobs let the runner's IP through the Key Vault firewall and remove it at the
 end. They stop first if `KEY_VAULT_ALLOWED_IP_RANGES` is empty or differs from the vault's rules.
 They also stop on any change to `module.github_oidc` or the identity group, which CI can't write.
-Apply those by hand. CI never applies `platform`. Both jobs stop if main has changed `infra` or
-`infra.yml` since the run's commit, so a re-run never applies old code.
+Apply those by hand. CI never applies `platform`. Both jobs stop if main has changed `infra`, other
+than its Markdown, or `infra.yml` since the run's commit, so a re-run never applies old code.
 
 Only one review or apply runs at a time. GitHub keeps one running and one pending job, so a later
 run waits and a third replaces the pending one, which shows as cancelled. A job waiting for
@@ -114,14 +114,16 @@ approval holds its place, so an apply left unapproved holds the queue until it i
 rejected or times out. To recover from either case, start a manual run on main.
 
 The workflow runs on every pull request with no paths filter, so the `infra-gate` job reports on
-each one and is a required check. On a push to main it runs when `infra` or `infra.yml` changes,
-but not when the only `infra` files changed are Markdown and `infra.yml` is unchanged. A README
-change therefore never waits for approval or holds the apply queue. Every value comes from a repository secret, so the public log
-masks it. The plan, review and apply jobs send their tofu output and the firewall steps' az output
-through the same filter as the comment. It masks GUIDs, long base64 and hex IDs, and IPv4
-addresses. The check job's fmt and validate output isn't filtered, since it only echoes committed
-code. Errors from azure/login itself, with their trace and correlation IDs, can't be filtered. The
-plan file never leaves the runner, so the raw plan is only available by running it locally.
+each one and is a required check. On a push to main it runs when `infra` or `infra.yml` changes, but
+not when the only `infra` files changed are Markdown and `infra.yml` is unchanged. Markdown never
+marks a root as changed either, and the jobs' check against main ignores it. So a README change
+never waits for approval, holds the apply queue or stops a run already waiting. Every value comes
+from a repository secret, so the public log masks it. The plan, review and apply jobs send their
+tofu output and the firewall steps' az output through the same filter as the comment. It masks
+GUIDs, long base64 and hex IDs, and IPv4 addresses. The check job's fmt and validate output isn't
+filtered, since it only echoes committed code. Errors from azure/login itself, with their trace and
+correlation IDs, can't be filtered. The plan file never leaves the runner, so the raw plan is only
+available by running it locally.
 
 OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are pinned by
 version and SHA256.
