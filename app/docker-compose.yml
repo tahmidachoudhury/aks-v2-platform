@@ -3,8 +3,10 @@
 # The services have no built-in hosts or secrets, so each one gets every
 # setting it needs here.
 services:
+  # Postgres and Redis use the tag and digest the k8s/data StatefulSets pin,
+  # so a local run uses the image the cluster runs. Bump them together.
   postgres:
-    image: postgres:16
+    image: postgres:16.16-bookworm@sha256:ce3efec6bc404f6b15ebf5d9bed6b45a9d4655aea238d7dacc3467ccb05a1175
     environment:
       POSTGRES_DB: orders
       POSTGRES_USER: app
@@ -22,7 +24,7 @@ services:
       start_period: 60s
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-bookworm@sha256:2e3eb11462c4e3759e6972678dd051d150ff54b1e60714b3c33b701260172a90
     ports:
       - "6379:6379"
     healthcheck:

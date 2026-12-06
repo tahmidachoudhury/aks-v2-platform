@@ -145,10 +145,10 @@ Postgres's disk is mounted at `/var/lib/postgresql/data` and `PGDATA` is `/var/l
 
 | Component | Image | Why this version |
 | --- | --- | --- |
-| Postgres | `postgres:16.16-bookworm`, pinned by digest | Major 16 matches local development in `app/docker-compose.yml`. Supported until November 2028 |
-| Redis | `redis:7.4.12-bookworm`, pinned by digest | Major 7 matches compose |
+| Postgres | `postgres:16.16-bookworm`, pinned by digest | Local development in `app/docker-compose.yml` pins the same tag and digest. Supported until November 2028 |
+| Redis | `redis:7.4.12-bookworm`, pinned by digest | Compose pins the same tag and digest |
 
-Both use the multi-arch index digest, so the tag can't move. To upgrade, change the tag and digest together. A Postgres major upgrade needs `pg_upgrade` or a dump and restore, which the nightly rebuild makes moot here.
+Both use the multi-arch index digest, so the tag can't move. To upgrade, change the tag and digest together, here and in `app/docker-compose.yml`. A Postgres major upgrade needs `pg_upgrade` or a dump and restore, which the nightly rebuild makes moot here.
 
 ## Probes and shutdown
 
