@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -415,6 +416,9 @@ func settleReservations(w http.ResponseWriter, r *http.Request, status, productU
 		return
 	}
 
+	// Lock the products in one order, by id, so two settles that share
+	// products wait for each other rather than deadlock
+	sort.Slice(items, func(i, j int) bool { return items[i].productID < items[j].productID })
 	for _, it := range items {
 		if _, err := tx.Exec(productUpdate, it.quantity, it.productID); err != nil {
 			httpError(w, "stock update failed", http.StatusInternalServerError)

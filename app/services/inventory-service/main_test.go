@@ -274,6 +274,20 @@ func TestHandleFulfil(t *testing.T) {
 			},
 		},
 		{
+			// Products are updated in id order whatever order the claim
+			// returns them in, so a concurrent /fulfil and /release lock
+			// them in the same order and cannot deadlock. sqlmock matches
+			// the expectations in order.
+			name: "updates products in id order", want: http.StatusOK, wantFulfilled: 2,
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				mock.ExpectQuery(claim).WithArgs(7, "fulfilled").WillReturnRows(claimed().AddRow("p2", 1).AddRow("p1", 2))
+				mock.ExpectExec(deduct).WithArgs(2, "p1").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec(deduct).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			},
+		},
+		{
 			// Already fulfilled by an earlier call: nothing is claimed and no
 			// stock update may run
 			name: "repeat call deducts nothing", want: http.StatusOK, wantFulfilled: 0,
