@@ -71,10 +71,11 @@ jobs:
       # head against the merge base, a push diffs before..after, and with no
       # range to trust every root counts as changed. A root changes when a file
       # changes in its folder or in a module it calls, read from the
-      # source = "../modules/<name>" lines in its .tf files. Markdown never
-      # counts, so a README beside a change to another root doesn't plan its
-      # own root. A change to this file or to infra/.tflint.hcl changes every
-      # root, and so does a manual run.
+      # source = "../modules/<name>" lines in its .tf files. Markdown under
+      # infra never counts, as in the push paths and the head check, so a
+      # README beside a change to another root doesn't plan its own root. A
+      # change to this file or to infra/.tflint.hcl changes every root, and so
+      # does a manual run.
       - name: List the roots that changed
         id: diff
         env:
@@ -103,7 +104,7 @@ jobs:
             echo "No commit range for this $EVENT, so every root counts as changed."
             changed=$all
           else
-            files=$(git -c core.quotePath=false diff --name-only --no-renames "$range" | { grep -v '\.md$' || true; })
+            files=$(git -c core.quotePath=false diff --name-only --no-renames "$range" | { grep -v '^infra/.*\.md$' || true; })
             if grep -qxF -e .github/workflows/infra.yml -e infra/.tflint.hcl <<<"$files"; then
               echo "infra.yml or infra/.tflint.hcl changed in $range, so every root counts as changed."
               changed=$all
@@ -440,8 +441,9 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin main
           if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- infra ':(exclude,glob)infra/**/*.md' .github/workflows/infra.yml; then
-            echo "main has changed infra or infra.yml since this commit, so this run would apply"
-            echo "old code. Start a manual run of this workflow on main to review and apply it."
+            echo "main has changed infra code (not its Markdown) or infra.yml since this commit, so"
+            echo "this run would apply old code. Start a manual run of this workflow on main to"
+            echo "review and apply it."
             exit 1
           fi
           echo "main has the same infra code as this commit."
