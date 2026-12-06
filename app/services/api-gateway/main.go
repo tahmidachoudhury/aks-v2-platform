@@ -44,6 +44,28 @@ var (
 	// the request's trace. newMux builds it, after the telemetry providers
 	// are set: otelhttp takes them when it builds the transport.
 	upstream http.RoundTripper
+
+	// One reverse proxy per route prefix, all on upstream. newMux builds them.
+	proxies map[string]*httputil.ReverseProxy
+)
+
+// The server's write deadline, and the proxy timeouts that must fit inside
+// it. A proxied call still waiting when the deadline passes loses its
+// connection before the gateway's 502 gets out, and the caller waits for
+// Traefik's 502 instead.
+const (
+	writeTimeout = 30 * time.Second
+
+	// An in-cluster connect takes milliseconds. A backend at zero pods drops
+	// the SYN, and Go's default dial waits 30 s for an answer. Three seconds
+	// covers one lost SYN and its retransmit.
+	dialTimeout = 3 * time.Second
+
+	// Twice the 10 s the order, payment and shipping services may spend
+	// publishing to Service Bus after they commit, so a slow publish still
+	// gets its answer through rather than a 502 for a change that was made.
+	// With the dial it leaves 7 s of writeTimeout for the 502 to get out.
+	responseHeaderTimeout = 20 * time.Second
 )
 
 func main() {
@@ -94,7 +116,7 @@ func main() {
 
 	mux, err := newMux(dashboardURL)
 	if err != nil {
-		log.Fatalf("invalid DASHBOARD_SERVICE_URL: %v", err)
+		log.Fatalf("invalid service URL: %v", err)
 	}
 
 	port := getEnv("PORT", "8080")
@@ -107,7 +129,7 @@ func main() {
 		Addr:         ":" + port,
 		Handler:      dropBaggage(instrument(mux)),
 		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 30 * time.Second,
+		WriteTimeout: writeTimeout,
 		IdleTimeout:  120 * time.Second,
 	}
 
@@ -165,7 +187,11 @@ func dropBaggage(next http.Handler) http.Handler {
 }
 
 func newMux(dashboardURL string) (*http.ServeMux, error) {
-	upstream = tracedTransport(http.DefaultTransport)
+	upstream = tracedTransport(newTransport())
+	var err error
+	if proxies, err = newProxies(routes); err != nil {
+		return nil, err
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/healthz", handleHealth)
@@ -191,6 +217,37 @@ func newMux(dashboardURL string) (*http.ServeMux, error) {
 	mux.Handle("GET /{$}", page)
 	mux.HandleFunc("/", handleProxy)
 	return mux, nil
+}
+
+// newTransport is Go's default transport with a short dial and a bound on
+// the wait for a backend's response headers, so the gateway answers 502
+// itself when a backend is gone or hung.
+func newTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
+	t.ResponseHeaderTimeout = responseHeaderTimeout
+	return t
+}
+
+// newProxies builds the reverse proxy for each route once. They share the
+// upstream transport and its pooled connections, and each answers 502 itself
+// when its backend cannot be reached or does not answer in time.
+func newProxies(targets map[string]string) (map[string]*httputil.ReverseProxy, error) {
+	byPrefix := make(map[string]*httputil.ReverseProxy, len(targets))
+	for prefix, targetURL := range targets {
+		target, err := url.Parse(targetURL)
+		if err != nil {
+			return nil, fmt.Errorf("route %s: %w", prefix, err)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		proxy.Transport = upstream
+		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			log.Printf("Proxy error: %v", err)
+			httpError(w, "service unavailable", http.StatusBadGateway)
+		}
+		byPrefix[prefix] = proxy
+	}
+	return byPrefix, nil
 }
 
 // handleHealth reports Redis but never fails on it: without Redis the gateway
@@ -354,21 +411,8 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Find matching route. A prefix matches only up to a "/", so
 	// /api/ordersfoo does not reach order-service.
-	for prefix, targetURL := range routes {
+	for prefix, proxy := range proxies {
 		if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/") {
-			target, err := url.Parse(targetURL)
-			if err != nil {
-				httpError(w, "bad upstream config", http.StatusInternalServerError)
-				return
-			}
-
-			proxy := httputil.NewSingleHostReverseProxy(target)
-			proxy.Transport = upstream
-			proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-				log.Printf("Proxy error: %v", err)
-				httpError(w, "service unavailable", http.StatusBadGateway)
-			}
-
 			// Strip the route prefix for downstream
 			r.URL.Path = strings.TrimPrefix(r.URL.Path, prefix)
 			if r.URL.Path == "" {
