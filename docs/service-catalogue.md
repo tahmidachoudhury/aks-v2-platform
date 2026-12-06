@@ -477,7 +477,7 @@ Timed background jobs that work directly on other services' tables.
 **Notes:**
 
 - Each job runs once at startup and then on a ticker:
-  - `expire_reservations`, every minute, settles and then expires reservations by their order's status (#134):
+  - `expire_reservations`, every minute, expires and then settles reservations by their order's status (#134). Expiry goes first since it needs only the database, so a slow inventory-service cannot hold it up:
     - Shipped or delivered: it calls inventory-service's `POST /fulfil`, which takes the quantity off `stock` and `reserved` once.
     - Cancelled: it calls `POST /release`, which returns the stock.
     - Confirmed or processing: the reservation is held. It never expires, so a paid order keeps its stock until it ships.
