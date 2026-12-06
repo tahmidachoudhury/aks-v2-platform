@@ -472,7 +472,7 @@ Timed background jobs that work directly on other services' tables.
 
 **Events:** none directly. Cancelling through order-service publishes `order.status_changed`.
 
-**Outbound calls:** order-service `PUT /status` and inventory-service `POST /release` for abandoned orders, and inventory-service `POST /fulfil` and `POST /release` to settle reservations, sent with `X-User-Email: scheduler` and `X-User-Role: service`. Comments mention payment-service `/charge` for retries and notification-service for the digest, with no code.
+**Outbound calls:** order-service `PUT /status` to cancel abandoned orders, and inventory-service `POST /fulfil` and `POST /release` to settle reservations, sent with `X-User-Email: scheduler` and `X-User-Role: service`. Comments mention payment-service `/charge` for retries and notification-service for the digest, with no code.
 
 **Notes:**
 
@@ -480,10 +480,10 @@ Timed background jobs that work directly on other services' tables.
   - `expire_reservations`, every minute, expires and then settles reservations by their order's status (#134). Expiry goes first since it needs only the database, so a slow inventory-service cannot hold it up. Every order that exists keeps its reservation until it ships, is delivered or is cancelled:
     - Shipped or delivered: it calls inventory-service's `POST /fulfil`, which takes the quantity off `stock` and `reserved` once.
     - Cancelled: it calls `POST /release`, which returns the stock.
-    - Pending, confirmed or processing: the reservation is held and never expires. A pending order's is released once the order is cancelled, by the customer, an admin or `abandoned_carts` after 30 minutes, so an abandoned cart holds its stock for about 30 to 35 minutes. A paid order keeps its stock until it ships.
+    - Pending, confirmed or processing: the reservation is held and never expires. A pending order's is released once the order is cancelled, by the customer, an admin or `abandoned_carts` after 30 minutes, so an abandoned cart holds its stock for about 30 to 36 minutes. A paid order keeps its stock until it ships.
     - No order row, and past `expires_at`: it expires the reservation itself in `products` and `reservations`, one transaction per reservation. It moves the reservation from `active` to `expired` with a conditional UPDATE that checks again that the order row is missing, so overlapping runs return its stock once.
     - A failed call or reservation is logged and retried on the next run. An order with no active reservation deducts nothing. The job keeps its old name, which its span and the runbooks use.
-  - `abandoned_carts`, every 5 minutes: cancels `pending` orders older than 30 minutes through order-service's `PUT /status`, then releases their stock through inventory-service's `POST /release`. If the cancel fails, the order stays `pending` and the next run retries it. This cancel is what ends an abandoned cart's reservation. If the release fails, `expire_reservations` releases the stock on its next run, as for any cancelled order.
+  - `abandoned_carts`, every 5 minutes: cancels `pending` orders older than 30 minutes through order-service's `PUT /status`. If the cancel fails, the order stays `pending` and the next run retries it. This cancel is what ends an abandoned cart's reservation, but the job doesn't release the stock itself. The next `expire_reservations` run does, as for any cancelled order, keyed on the order's status at that moment. order-service doesn't check the status it read before writing the new one, so a confirm racing the cancel can win, and a release here would take that order's stock. The stock comes back up to a minute after the cancel.
   - `retry_failed_payments`, every 15 minutes: counts failed payments from the last hour and logs the count. It retries nothing.
   - `daily_digest`, every hour: logs order and revenue counts.
   - `cleanup_old_events`, every 30 minutes: deletes `order_events` rows older than 90 days.

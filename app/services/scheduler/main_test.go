@@ -166,13 +166,13 @@ func fakeBackends(t *testing.T, status func(service string, orderID int) int) fu
 }
 
 // Pins #123: abandoned orders are cancelled through order-service's state
-// machine, not with a direct UPDATE, and their stock is released after.
+// machine, not with a direct UPDATE. Pins #134: the job never calls
+// inventory-service. The next expire_reservations run releases a cancelled
+// order's stock, keyed on the order's final status, so a confirm that wins
+// the race with the cancel keeps its stock.
 func TestDetectAbandonedOrders(t *testing.T) {
 	cancel := func(id int) call {
 		return call{"order", http.MethodPut, "/status", "scheduler", map[string]interface{}{"order_id": float64(id), "new_status": "cancelled"}}
-	}
-	release := func(id int) call {
-		return call{"inventory", http.MethodPost, "/release", "scheduler", map[string]interface{}{"order_id": float64(id)}}
 	}
 	ok := func(string, int) int { return http.StatusOK }
 
@@ -183,13 +183,19 @@ func TestDetectAbandonedOrders(t *testing.T) {
 		want   []call
 	}{
 		{
-			name:   "cancels then releases stock",
+			name:   "cancels and leaves the release to expire_reservations",
 			orders: []int{5},
 			status: ok,
-			want:   []call{cancel(5), release(5)},
+			want:   []call{cancel(5)},
 		},
 		{
-			name:   "refused cancel leaves the stock reserved",
+			name:   "cancels every abandoned order and never calls inventory-service",
+			orders: []int{5, 6, 7},
+			status: ok,
+			want:   []call{cancel(5), cancel(6), cancel(7)},
+		},
+		{
+			name:   "refused cancel is left for the next run",
 			orders: []int{5},
 			status: func(s string, _ int) int {
 				if s == "order" {
@@ -200,17 +206,6 @@ func TestDetectAbandonedOrders(t *testing.T) {
 			want: []call{cancel(5)},
 		},
 		{
-			name:   "failed release is not retried",
-			orders: []int{5},
-			status: func(s string, _ int) int {
-				if s == "inventory" {
-					return http.StatusInternalServerError
-				}
-				return http.StatusOK
-			},
-			want: []call{cancel(5), release(5)},
-		},
-		{
 			name:   "one failure does not stop the rest",
 			orders: []int{5, 6},
 			status: func(s string, id int) int {
@@ -219,7 +214,7 @@ func TestDetectAbandonedOrders(t *testing.T) {
 				}
 				return http.StatusOK
 			},
-			want: []call{cancel(5), cancel(6), release(6)},
+			want: []call{cancel(5), cancel(6)},
 		},
 		{
 			name:   "nothing abandoned",
@@ -242,7 +237,13 @@ func TestDetectAbandonedOrders(t *testing.T) {
 
 			detectAbandonedOrders(context.Background())
 
-			got, _ := json.Marshal(calls())
+			made := calls()
+			for _, c := range made {
+				if c.Service == "inventory" {
+					t.Errorf("called inventory-service %s %s, want no call", c.Method, c.Path)
+				}
+			}
+			got, _ := json.Marshal(made)
 			want, _ := json.Marshal(tt.want)
 			if string(got) != string(want) {
 				t.Errorf("calls:\n got  %s\n want %s", got, want)

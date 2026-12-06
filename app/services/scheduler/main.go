@@ -40,9 +40,9 @@ func main() {
 	}
 	defer db.Close()
 
-	// Internal service URLs. Abandoned orders are cancelled through order-service
-	// and their stock released through inventory-service, and expire_reservations
-	// fulfils and releases reservations through inventory-service.
+	// Internal service URLs. Abandoned orders are cancelled through
+	// order-service, and expire_reservations fulfils and releases reservations
+	// through inventory-service.
 	services = map[string]string{
 		"order":     requireEnv("ORDER_SERVICE_URL"),
 		"inventory": requireEnv("INVENTORY_SERVICE_URL"),
@@ -368,10 +368,15 @@ func expireReservation(ctx context.Context, id int) (bool, error) {
 	return true, nil
 }
 
-// detectAbandonedOrders cancels orders stuck in pending for 30 minutes. That
-// cancel is what ends an abandoned cart's reservation: a pending order's
-// reservation never expires. It stops between orders, and aborts its service
-// calls, once ctx is cancelled.
+// detectAbandonedOrders cancels orders stuck in pending for 30 minutes,
+// through order-service. That cancel is what ends an abandoned cart's
+// reservation: a pending order's reservation never expires. It does not
+// release the stock itself. The next expire_reservations run releases it, as
+// for any cancelled order, keyed on the order's status at that moment. A
+// confirm racing the cancel can win order-service's status write, and a
+// release here would then take the stock of an order that is going ahead. So
+// an abandoned cart's stock comes back up to a minute after its cancel. It
+// stops between orders, and aborts its service calls, once ctx is cancelled.
 func detectAbandonedOrders(ctx context.Context) {
 	cutoff := time.Now().Add(-30 * time.Minute)
 
@@ -409,14 +414,6 @@ func detectAbandonedOrders(ctx context.Context) {
 		if err != nil || code != http.StatusOK {
 			log.Printf("abandoned_carts: cancelling order #%d failed (status %d): %v", id, code, err)
 			continue
-		}
-
-		// Release the reserved stock now. If this fails, expire_reservations
-		// releases it on its next run, since the order is now cancelled.
-		code, err = callService(ctx, http.MethodPost, services["inventory"]+"/release",
-			map[string]interface{}{"order_id": id}, nil)
-		if err != nil || code != http.StatusOK {
-			log.Printf("abandoned_carts: releasing stock for order #%d failed (status %d): %v", id, code, err)
 		}
 
 		log.Printf("Cancelled abandoned order #%d", id)
