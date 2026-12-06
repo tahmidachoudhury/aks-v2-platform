@@ -18,7 +18,8 @@
 #      *_FROM_ARGOCD or ACR_LOGIN_SERVER placeholder left in the output.
 #    - A chart is pulled at its pinned version and rendered with its value
 #      files, where $values is this checkout, then its valuesObject, which
-#      wins, as in Argo CD. CRDs are included.
+#      wins, as in Argo CD. CRDs are included, and only these renders skip
+#      them in kubeconform, which has no schema for a CustomResourceDefinition.
 #    - A path with no kustomize block must be a kustomization, which step 1
 #      built.
 #    A field this script doesn't apply fails the check rather than being
@@ -50,29 +51,35 @@ export HELM_CACHE_HOME="$work/helm/cache" HELM_CONFIG_HOME="$work/helm/config" H
 
 failed=
 
-# Schemas are fetched once per run into the cache. The pinned Kubernetes
-# schemas have none for CustomResourceDefinition, so the CRDs the charts
-# install are skipped by that one kind. A custom resource with no schema in
-# the catalog still fails.
+# Schemas are fetched once per run into the cache. Extra arguments go to
+# kubeconform.
 conform() {
   kubeconform -strict -summary -cache "$work/kubeconform-cache" \
     -kubernetes-version "$K8S_VERSION" \
-    -schema-location "$K8S_SCHEMAS" -schema-location "$CRDS_CATALOG" \
-    -skip apiextensions.k8s.io/v1/CustomResourceDefinition -
+    -schema-location "$K8S_SCHEMAS" -schema-location "$CRDS_CATALOG" "$@" -
 }
 
-# check NAME COMMAND...: runs the command, then kubeconform on its output.
-# Records NAME as failed on a command error, an empty output or a schema
-# error.
+# check [--skip-crds] NAME COMMAND...: runs the command, then kubeconform on
+# its output. Records NAME as failed on a command error, an empty output or
+# a schema error. The pinned Kubernetes schemas have none for
+# CustomResourceDefinition, so --skip-crds, for the chart renders only,
+# skips that one kind: the CRDs a chart installs. A custom resource with no
+# schema in the catalog still fails, and so does a CRD anywhere else.
 check() {
-  local name=$1 out
+  local name out
+  local -a skip=()
+  if [[ $1 == --skip-crds ]]; then
+    skip=(-skip apiextensions.k8s.io/v1/CustomResourceDefinition)
+    shift
+  fi
+  name=$1
   shift
   if ! out=$("$@"); then
     failed="$failed $name"
   elif [[ -z "$out" ]]; then
     echo "$name renders no resources."
     failed="$failed $name"
-  elif ! conform <<< "$out"; then
+  elif ! conform ${skip[@]+"${skip[@]}"} <<< "$out"; then
     failed="$failed $name"
   fi
 }
@@ -177,23 +184,38 @@ build_kustomize_source() {
 # Application's name and namespace, and the source with the Application's
 # other sources by ref name, as JSON.
 render_chart_source() {
-  local app=$1 namespace=$2 src=$3 repo chart version release ref dir file
-  local -a values=()
+  local app=$1 namespace=$2 src=$3 repo chart version release ref dir file tmp attempt
+  local -a values=() pull=()
   repo=$(jq -r .src.repoURL <<< "$src")
   chart=$(jq -r .src.chart <<< "$src")
   version=$(jq -r .src.targetRevision <<< "$src")
   release=$(jq -r --arg app "$app" '.src.helm.releaseName // $app' <<< "$src")
 
-  # A chart is pulled once per run, however many sources use it. A repoURL
-  # with no scheme is an OCI registry, as Argo CD reads it.
+  # A chart is pulled once per run, however many sources use it, with up to
+  # three tries for a repository blip. It lands in its cache folder only
+  # once a pull succeeds, so a failed pull leaves nothing for the next source
+  # of the same chart to mistake for it. A repoURL with no scheme is an OCI
+  # registry, as Argo CD reads it.
   dir="$work/charts/$(tr -c 'A-Za-z0-9._-' _ <<< "$repo/$chart/$version")"
   if [[ ! -d "$dir" ]]; then
-    mkdir "$dir"
     if [[ "$repo" == *://* && "$repo" != oci://* ]]; then
-      helm pull "$chart" --repo "$repo" --version "$version" -d "$dir" >&2 || return 1
+      pull=(helm pull "$chart" --repo "$repo" --version "$version")
     else
-      helm pull "oci://${repo#oci://}/$chart" --version "$version" -d "$dir" >&2 || return 1
+      pull=(helm pull "oci://${repo#oci://}/$chart" --version "$version")
     fi
+    for attempt in 1 2 3; do
+      tmp=$(mktemp -d "$work/charts/pull.XXXX")
+      if "${pull[@]}" -d "$tmp" >&2; then
+        mv "$tmp" "$dir"
+        break
+      fi
+      rm -rf "$tmp"
+      if [[ $attempt -eq 3 ]]; then
+        echo "$app: couldn't pull $chart $version from $repo after 3 tries." >&2
+        return 1
+      fi
+      sleep 5
+    done
   fi
 
   while IFS= read -r file; do
@@ -216,29 +238,53 @@ render_chart_source() {
 # 3. Each source of the rendered Applications. Each line is one source, with
 # its Application's name and namespace and the Application's sources by ref.
 sources=
-if [[ -n "$apps" ]] && ! sources=$(yq ea -o=json -I0 '[select(.kind == "Application")]' <<< "$apps" | jq -c '
-    .[] | .metadata.name as $app | .spec.destination.namespace as $ns
-    | (.spec.sources // [.spec.source]) as $srcs
-    | ($srcs | map(select(.ref) | {(.ref): .}) | add // {}) as $refs
-    | $srcs[] | {app: $app, ns: $ns, refs: $refs, src: .}'); then
-  echo "Couldn't read the Applications from the argocd/apps render."
-  failed="$failed argocd/apps-sources"
-  sources=
+# An Application with no source at all gives one line with a null source, so
+# it fails below rather than dropping out.
+if [[ -n "$apps" ]]; then
+  if ! sources=$(yq ea -o=json -I0 '[select(.kind == "Application")]' <<< "$apps" | jq -c '
+      .[] | .metadata.name as $app | .spec.destination.namespace as $ns
+      | ([.spec.sources // [.spec.source] | .[] | select(. != null)]) as $srcs
+      | ($srcs | map(select(.ref) | {(.ref): .}) | add // {}) as $refs
+      | (if $srcs == [] then [null] else $srcs end)[] | {app: $app, ns: $ns, refs: $refs, src: .}'); then
+    echo "Couldn't read the Applications from the argocd/apps render."
+    failed="$failed argocd/apps-sources"
+    sources=
+  elif [[ -z "$sources" ]]; then
+    echo "argocd/apps rendered no Application sources, so step 3 would check nothing."
+    failed="$failed argocd/apps-sources"
+  fi
 fi
 if [[ -n "$sources" ]]; then
   while IFS= read -r line; do
-    app=$(jq -r .app <<< "$line")
+    # Each read is guarded, so one malformed Application is recorded as
+    # failed and the loop goes on.
+    if ! app=$(jq -er .app <<< "$line"); then
+      echo "An Application in the argocd/apps render has no name."
+      failed="$failed argocd/apps-sources"
+      continue
+    fi
+    if ! jq -e '.src | type == "object"' <<< "$line" >/dev/null; then
+      echo "== Application $app"
+      echo "$app has no source or sources."
+      failed="$failed app/$app"
+      continue
+    fi
     # The fields this script knows how to apply. Anything else fails.
-    unknown=$(jq -r '[(.src | keys - ["repoURL", "targetRevision", "chart", "path", "ref", "helm", "kustomize"]),
+    if ! unknown=$(jq -r '[(.src | keys - ["repoURL", "targetRevision", "chart", "path", "ref", "helm", "kustomize"]),
       (.src.helm // {} | keys - ["releaseName", "valueFiles", "valuesObject"] | map("helm." + .)),
-      (.src.kustomize // {} | keys - ["images", "patches"] | map("kustomize." + .))] | flatten | join(", ")' <<< "$line")
+      (.src.kustomize // {} | keys - ["images", "patches"] | map("kustomize." + .))] | flatten | join(", ")' <<< "$line"); then
+      echo "== Application $app"
+      echo "Couldn't read $app's source."
+      failed="$failed app/$app"
+      continue
+    fi
     if [[ -n "$unknown" ]]; then
       echo "== Application $app"
       echo "$app has fields this script doesn't apply: $unknown. Teach $0 to apply them."
       failed="$failed app/$app"
     elif jq -e '.src.chart' <<< "$line" >/dev/null; then
       echo "== Application $app: chart $(jq -r '"\(.src.chart) \(.src.targetRevision), release \(.src.helm.releaseName // .app)"' <<< "$line")"
-      check "app/$app/$(jq -r '.src.helm.releaseName // .src.chart' <<< "$line")" \
+      check --skip-crds "app/$app/$(jq -r '.src.helm.releaseName // .src.chart' <<< "$line")" \
         render_chart_source "$app" "$(jq -r .ns <<< "$line")" "$line"
     elif jq -e '.src.kustomize' <<< "$line" >/dev/null; then
       echo "== Application $app: $(jq -r .src.path <<< "$line") with its kustomize block"
