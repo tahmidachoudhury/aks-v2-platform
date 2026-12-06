@@ -1,6 +1,6 @@
 # argocd
 
-**TL;DR:** Argo CD deploys everything in the cluster from this repo, as an app of apps. `make up` applies [`infra/argocd`](../infra/argocd/README.md), which installs Argo CD and one root Application. The root renders the Helm chart in [`apps/`](apps), which holds 23 child Applications: one per platform component, one for data, one each for backup and migrations, and one per service. Sync waves bring them up in order, and the root waits for each wave to turn Healthy before the next. Every Application syncs automatically with prune and selfHeal, except that data never prunes. OpenTofu passes values that must stay out of this public repo, such as client IDs, as Helm values on the root. The UI is reached with `kubectl port-forward` only. To roll back one service, revert its tag bump in Git. The runbook is in [Rollback](#rollback).
+**TL;DR:** Argo CD deploys everything in the cluster from this repo, as an app of apps. `make up` applies [`infra/argocd`](../infra/argocd/README.md), which installs Argo CD and one root Application. The root renders the Helm chart in [`apps/`](apps), which holds 23 child Applications: one per platform component, one for data, one each for backup and migrations, and one per service. Sync waves bring them up in order, and the root waits for each wave to turn Healthy before the next. Every Application syncs automatically with prune and selfHeal, except that data never prunes. OpenTofu passes values that must stay out of this public repo, such as client IDs, as Helm values on the root. The UI is reached with `kubectl port-forward` only. To roll back one service, revert its tag bump in Git, then revert or fix the source change behind it. The runbook is in [Rollback](#rollback).
 
 Filled by P7-01 (#73) to P7-06 (#78).
 
@@ -216,6 +216,17 @@ Each service is its own Application, so a rollback touches none of the other eig
    kubectl --context aks-v2-platform -n apps rollout status statefulset/scheduler --timeout=5m
    ```
 
+5. If the bad release came from a source change, revert or fix that too. The tag revert only moves the overlay, and main still holds the bad code. `app.yml` builds the service from main on the next change to `app/services/<service>`, and the bump deploys that build, so the fault ships again. A manual run of `app.yml` on main, or a change to `app.yml`, rebuilds every service from main and pins the bad tag again the same way. Merge the source revert or fix before any other change to that service's folder:
+
+   ```bash
+   git log --oneline -3 -- app/services/<service>
+   git revert <commit>
+   ```
+
+   The ruleset merges pull requests with merge commits, so to revert a pull request of several commits in one go, revert its merge commit with `git revert -m 1 <merge commit>`.
+
+   Its merge is itself a change to the folder, so `app.yml` builds and pushes a fixed image, and the bump pull request deploys it with no manual step. P9-05 did this with [#246](https://github.com/tahmidachoudhury/aks-v2-platform/pull/246) and its bump [#247](https://github.com/tahmidachoudhury/aks-v2-platform/pull/247) ([Clean-up](../docs/drills.md#clean-up)).
+
 ### Faster: `argocd app rollback`, then revert
 
 `argocd app rollback` redeploys an earlier sync from the Application's history without a merge. It refuses to run while auto-sync is on, and auto-sync would put Git's broken tag straight back. The root's selfHeal also manages each child's spec, so turning off auto-sync on the child alone lasts only until the root heals it. Turn it off on the root first:
@@ -234,7 +245,7 @@ argocd app set root --sync-policy automated --auto-prune --self-heal
 argocd app get <service>
 ```
 
-Don't turn auto-sync back on before the revert has merged, or the broken tag redeploys. The scheduler step above applies here too. The next morning's `make up` resets the root's policy, since OpenTofu creates it.
+Don't turn auto-sync back on before the revert has merged, or the broken tag redeploys. The scheduler step above applies here too. So does step 5: revert or fix the source change before any other change to the service's folder, or its next build ships the fault again. The next morning's `make up` resets the root's policy, since OpenTofu creates it.
 
 ## Proving it
 
