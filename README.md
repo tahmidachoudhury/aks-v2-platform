@@ -63,7 +63,7 @@ The service images must already be in ACR. `app.yml` pushes them from main, or `
 
 ## Architecture diagram
 
-One diagram of the whole platform: the network path in, the cluster's namespaces, the data and messaging, and how a change in Git reaches the cluster. Solid arrows carry requests, data and deploys. Dotted arrows are control: scaling, secrets, snapshots, certificate checks and logs.
+One diagram of the whole platform: the network path in, the cluster's namespaces, the data and messaging, and how a change in Git reaches the cluster. Solid arrows carry requests, data and deploys. Dotted arrows are control and supporting paths: scaling, secrets, snapshots, certificate checks, logs, the kubelet's image pulls from ACR, and the one egress IP the Service Bus firewall allows.
 
 ```mermaid
 flowchart TB
