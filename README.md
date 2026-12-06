@@ -98,12 +98,12 @@ _Written under P10-02 (#98)._
 
 Secrets live in Key Vault and reach a pod in four hops, with no secret in Git or in OpenTofu state:
 
-1. OpenTofu generates each value in the `persistent` root and writes it to Key Vault, write-only.
+1. OpenTofu generates each value in the `persistent` root and writes it to Key Vault, write-only. The New Relic licence key is the exception, set by hand.
 2. External Secrets Operator signs in as `id-external-secrets` through workload identity and reads the vault through the `azure-key-vault` ClusterSecretStore.
 3. One ExternalSecret per service and rotation class writes a Kubernetes Secret in `apps`.
 4. The pod reads it with `envFrom` at start-up. Reloader restarts only the workloads whose Secret changed.
 
-The JWT key, admin password and webhook secret refresh hourly and restart one service each. The Postgres and Redis passwords move only on a `force-sync`, server first. In [P9-08](docs/drills.md#p9-08-test-secret-rotation) a Postgres rotation restarted exactly the seven services that use the database, and new connections failed for 22 s. The full path, the rotation runbook and the timings are in [docs/secrets.md](docs/secrets.md).
+The JWT key, admin password and webhook secret refresh hourly and restart one service each. The copies of the Postgres and Redis passwords in `apps` and `data` move only on a `force-sync`, server first. In [P9-08](docs/drills.md#p9-08-test-secret-rotation) a Postgres rotation restarted exactly the seven services that use the database, and new connections failed for 22 s. The full path, the rotation runbook and the timings are in [docs/secrets.md](docs/secrets.md).
 
 ## Storage and restore
 
