@@ -112,7 +112,17 @@ _Written under P10-06 (#102)._
 
 ## Observability
 
-_Written under P10-07 (#103)._
+An OpenTelemetry Collector sends metrics and traces to New Relic, about 97 MB an hour, or 21 GB a month at the cluster's working hours. Monthly cost at that volume, with prices checked on 6 December 2026:
+
+| Option | One engineer | Team of five | Retention | Lock-in |
+| --- | --- | --- | --- | --- |
+| New Relic (chosen) | $0, inside the 100 GB free tier | $406 | Metrics 13 months aggregated, spans 8 days | High: NRQL dashboards and alerts |
+| Azure Managed Prometheus with Managed Grafana | $68.50 | $92.50 | Metrics 18 months | Medium: PromQL and Grafana move |
+| Grafana Cloud | $0 on Free | $35 on Pro | Pro: metrics 13 months, traces 30 days | Low |
+| Datadog | $152 plus custom metrics | The same | Metrics 15 months | High |
+| Self-hosted Prometheus, Grafana, Loki and Tempo | About $33 of Azure capacity, plus the time to run it | The same | Limited by disk | Low |
+
+At this volume the data is nearly free, and the price per user is what differs. New Relic suits one engineer. For a real team the ADR picks Azure Managed Prometheus with Grafana, and Grafana Cloud is cheaper still at this size. Every number, with its source link, and the ops burden of each are in [docs/observability.md](docs/observability.md).
 
 ## Things to consider
 
