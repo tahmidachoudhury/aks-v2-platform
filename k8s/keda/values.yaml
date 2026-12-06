@@ -37,6 +37,9 @@ resources:
 # one ScaledObject. AKS's admissions enforcer also rewrites every webhook's
 # namespaceSelector, which makes a second helm upgrade fail on a field
 # conflict (see k8s/cert-manager/values.yaml), and this chart can't declare
-# the selector to avoid it. Saves a pod too.
+# the selector to avoid it. Saves a pod too. Turning them on also needs 9443,
+# the webhook's port, in allow-api-server-calls in
+# k8s/namespaces/networkpolicy-platform.yaml, or platform's default deny
+# stops the API server reaching it.
 webhooks:
   enabled: false
