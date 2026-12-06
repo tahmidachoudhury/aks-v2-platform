@@ -97,7 +97,9 @@ approval holds its place, so an apply left unapproved holds the queue until it i
 rejected or times out. To recover from either case, start a manual run on main.
 
 The workflow runs on every pull request with no paths filter, so the `infra-gate` job reports on
-each one and is a required check. Every value comes from a repository secret, so the public log
+each one and is a required check. On a push to main it runs when `infra` or `infra.yml` changes,
+but not when the only `infra` files changed are Markdown and `infra.yml` is unchanged. A README
+change therefore never waits for approval or holds the apply queue. Every value comes from a repository secret, so the public log
 masks it. The plan, review and apply jobs send their tofu output and the firewall steps' az output
 through the same filter as the comment. It masks GUIDs, long base64 and hex IDs, and IPv4
 addresses. The check job's fmt and validate output isn't filtered, since it only echoes committed

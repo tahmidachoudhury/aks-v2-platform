@@ -26,8 +26,12 @@ on:
   pull_request:
   push:
     branches: [main]
+    # A merge that changes only Markdown under infra starts no run, so a README
+    # change never plans persistent and holds the next apply at the approval.
+    # GitHub reads the patterns in order, so the negation must follow infra/**.
     paths:
       - "infra/**"
+      - "!infra/**/*.md"
       - ".github/workflows/infra.yml"
   workflow_dispatch:
 
