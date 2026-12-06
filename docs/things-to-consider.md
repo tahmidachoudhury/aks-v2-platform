@@ -16,7 +16,7 @@ Evidence: in [P9-06](drills.md#p9-06-test-dead-lettering-after-repeated-failures
 
 ## payment-service goes down for two minutes
 
-Today, no order is lost. Nothing on the order path calls payment-service yet, since the worker's handlers only log. Orders are created and the events wait in the queue. Callers of payment-service itself fail. The gateway's proxy uses Go's default 30 s dial timeout, so a call hangs for about 30 s, then Traefik answers 502.
+Today, no order is lost. Nothing on the order path calls payment-service yet, since the worker's handlers only log. Orders are created, and the worker takes their events from the queue and logs them. Callers of payment-service itself fail. The gateway's proxy uses Go's default 30 s dial timeout, so a call hangs for about 30 s, then Traefik answers 502.
 
 Evidence: in [P9-07](drills.md#p9-07-test-payment-service-outage-behaviour), with payment-service at zero for 138 s, `POST /api/orders/` returned 201 in every round and order 748 reached `delivered`. Ledger and charge calls timed out at the client's 5 s limit. They worked again 8 s after the scale-up, and every completed payment had its two ledger rows.
 
@@ -36,7 +36,7 @@ The services name their columns in every query, so a new column breaks no runnin
 
 Each service is its own Argo CD Application, so a rollback touches none of the other eight. The rollout keeps the old pod until a new one is Ready, so a crashing image never takes traffic. Revert the tag bump in Git. Then revert or fix the source change so the next build doesn't ship it again ([Rollback](../argocd/README.md#rollback)).
 
-Evidence: in [P9-05](drills.md#p9-05-drill-roll-back-a-bad-image) a crashing notification-service shipped through the normal pipeline. Its rollback by Git revert finished 580 s after the rollout was marked failed. The old pod served throughout: 535 health checks every 2 s all returned 200. The other services kept the same image, generation, ReplicaSet and pods.
+Evidence: in [P9-05](drills.md#p9-05-drill-roll-back-a-bad-image) a crashing notification-service shipped through the normal pipeline. Its rollback by Git revert finished 580 s after the rollout was marked failed. The old pod served throughout: 535 health checks every 2 s all returned 200. The other seven kept the same image, generation, ReplicaSet and pods. The worker changed only through KEDA scaling.
 
 Argo CD helps because the rollback is a reviewed commit, each service is isolated, and the old version returns with no `kubectl`. It hurts in two ways. selfHeal puts Git's tag straight back after a `kubectl rollout undo`. Polling adds about three minutes: 203 s of P9-05's 580 s was the wait for Argo CD's poll and the rollout. `argocd app rollback` is faster, but needs auto-sync off at the root first.
 
@@ -44,7 +44,7 @@ Argo CD helps because the rollback is a reviewed commit, each service is isolate
 
 Only the worker runs on spot. It holds no state and receives in PeekLock mode, so a message it hadn't completed returns when its lock expires. Orders never wait on it. It prefers spot but doesn't require it, so it still runs when the subscription's 3 spot vCPUs are used ([Spot](../k8s/apps/README.md#spot)).
 
-Nothing else may run there. Postgres and Redis are single replicas with their disks, and require on-demand nodes by affinity. The scheduler is a single replica that two copies would break. api-gateway and the order, payment and shipping services sit on the path a customer waits on. In the P6 live run a spot eviction gave the worker about 1 second of its 45-second grace period, which only a workload that can lose its pod at any moment can take.
+Nothing else may run there. Postgres and Redis are single replicas tied to their disks, and their affinity requires on-demand nodes. The scheduler runs as exactly one copy, so an eviction stops its jobs until the pod is recreated. api-gateway and the order, payment and shipping services sit on the path a customer waits on. A spot eviction gives almost no warning: in the P6 live run the worker got about 1 second of its 45-second grace period. Only a workload that can lose its pod at any moment can take that.
 
 ## The cost of logging
 
