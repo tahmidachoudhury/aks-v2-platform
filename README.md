@@ -140,7 +140,14 @@ The scheduler, Postgres and Redis stay at one because a second copy would double
 
 ## Database migrations
 
-_Written under P10-06 (#102)._
+Schema changes are numbered SQL files in [`k8s/migrations/sql/`](k8s/migrations/sql). The `db-migrate` Job applies them with golang-migrate (`migrate/migrate:v4.20.1`), connected as `app`, under a Postgres advisory lock. Argo CD runs it as a Sync hook in the `migrations` Application at wave 8, one wave before the services.
+
+- **At bootstrap**, a failed migration holds the services back. A deliberately failing file proved it on 26 November 2026.
+- **Day to day**, a migration merges before the release that needs it.
+- **Adding a column** to `orders`, which dashboard-api reads, goes in three releases: add it nullable, backfill if needed, then tighten it once no running or rollback release writes `NULL`.
+- **Rollback** is forward only. Roll the image back and leave the schema expanded. A failed file rolls back in its own transaction and leaves a dirty version to clear by hand.
+
+The run, the add-a-column steps and the recovery commands are in [docs/migrations.md](docs/migrations.md).
 
 ## Observability
 
