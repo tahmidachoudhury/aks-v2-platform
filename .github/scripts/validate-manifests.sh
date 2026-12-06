@@ -22,6 +22,8 @@
 #      them in kubeconform, which has no schema for a CustomResourceDefinition.
 #    - A path with no kustomize block must be a kustomization, which step 1
 #      built.
+#    - A source with only a ref serves values files to the charts. Any other
+#      source, such as one with both chart and kustomize, fails.
 #    A field this script doesn't apply fails the check rather than being
 #    skipped, so the script grows with the Applications.
 #
@@ -211,7 +213,7 @@ render_chart_source() {
       fi
       rm -rf "$tmp"
       if [[ $attempt -eq 3 ]]; then
-        echo "$app: couldn't pull $chart $version from $repo after 3 tries." >&2
+        echo "$app: couldn't pull $chart $version from $repo after 3 tries. The repository may be down, or the chart name or version may be wrong." >&2
         return 1
       fi
       sleep 5
@@ -237,21 +239,29 @@ render_chart_source() {
 
 # 3. Each source of the rendered Applications. Each line is one source, with
 # its Application's name and namespace and the Application's sources by ref.
+# Like Argo CD, an Application reads sources when it lists any and source
+# otherwise. One with neither gives a line with a null source, and a source
+# that isn't an object gives a line of its own, so each fails below as its
+# own Application rather than breaking the read for every other one.
+sources_failed() {
+  [[ " $failed " == *" argocd/apps-sources "* ]] || failed="$failed argocd/apps-sources"
+}
 sources=
-# An Application with no source at all gives one line with a null source, so
-# it fails below rather than dropping out.
 if [[ -n "$apps" ]]; then
   if ! sources=$(yq ea -o=json -I0 '[select(.kind == "Application")]' <<< "$apps" | jq -c '
-      .[] | .metadata.name as $app | .spec.destination.namespace as $ns
-      | ([.spec.sources // [.spec.source] | .[] | select(. != null)]) as $srcs
-      | ($srcs | map(select(.ref) | {(.ref): .}) | add // {}) as $refs
+      .[] | (.metadata.name? // null) as $app | (.spec.destination.namespace? // null) as $ns
+      | (.spec.sources? // null) as $many | (.spec.source? // null) as $one
+      | [if ($many | type) == "array" and ($many | length) > 0 then $many[]
+         elif $many != null and ($many | type) != "array" then $many
+         else $one end | select(. != null)] as $srcs
+      | ($srcs | map(select(type == "object" and (.ref | type) == "string") | {(.ref): .}) | add // {}) as $refs
       | (if $srcs == [] then [null] else $srcs end)[] | {app: $app, ns: $ns, refs: $refs, src: .}'); then
     echo "Couldn't read the Applications from the argocd/apps render."
-    failed="$failed argocd/apps-sources"
+    sources_failed
     sources=
   elif [[ -z "$sources" ]]; then
     echo "argocd/apps rendered no Application sources, so step 3 would check nothing."
-    failed="$failed argocd/apps-sources"
+    sources_failed
   fi
 fi
 if [[ -n "$sources" ]]; then
@@ -259,13 +269,17 @@ if [[ -n "$sources" ]]; then
     # Each read is guarded, so one malformed Application is recorded as
     # failed and the loop goes on.
     if ! app=$(jq -er .app <<< "$line"); then
-      echo "An Application in the argocd/apps render has no name."
-      failed="$failed argocd/apps-sources"
+      echo "An Application in the argocd/apps render has no name. Its source: $(jq -c '.src | if type == "object" then {repoURL, path, chart} else . end' <<< "$line" 2>/dev/null)"
+      sources_failed
       continue
     fi
     if ! jq -e '.src | type == "object"' <<< "$line" >/dev/null; then
       echo "== Application $app"
-      echo "$app has no source or sources."
+      if jq -e '.src == null' <<< "$line" >/dev/null; then
+        echo "$app has no source or sources."
+      else
+        echo "$app has a source that isn't an object: $(jq -c .src <<< "$line")"
+      fi
       failed="$failed app/$app"
       continue
     fi
@@ -282,6 +296,10 @@ if [[ -n "$sources" ]]; then
       echo "== Application $app"
       echo "$app has fields this script doesn't apply: $unknown. Teach $0 to apply them."
       failed="$failed app/$app"
+    elif jq -e '.src.chart and .src.kustomize' <<< "$line" >/dev/null; then
+      echo "== Application $app"
+      echo "$app has a source with both chart and kustomize. The chart render would skip the kustomize block."
+      failed="$failed app/$app"
     elif jq -e '.src.chart' <<< "$line" >/dev/null; then
       echo "== Application $app: chart $(jq -r '"\(.src.chart) \(.src.targetRevision), release \(.src.helm.releaseName // .app)"' <<< "$line")"
       check --skip-crds "app/$app/$(jq -r '.src.helm.releaseName // .src.chart' <<< "$line")" \
@@ -289,9 +307,19 @@ if [[ -n "$sources" ]]; then
     elif jq -e '.src.kustomize' <<< "$line" >/dev/null; then
       echo "== Application $app: $(jq -r .src.path <<< "$line") with its kustomize block"
       check "app/$app" build_kustomize_source "$app" "$(jq -c .src <<< "$line")"
-    elif path=$(jq -er '.src.path' <<< "$line") && ! kustomization_file "$path" >/dev/null; then
+    elif path=$(jq -er '.src.path' <<< "$line"); then
+      if ! kustomization_file "$path" >/dev/null; then
+        echo "== Application $app"
+        echo "$app's path $path has no kustomization file, so nothing here checks it."
+        failed="$failed app/$app"
+      fi
+    elif jq -e '.src.ref | type == "string"' <<< "$line" >/dev/null; then
+      # A ref-only source serves values files to the chart sources, which
+      # are checked with them.
+      :
+    else
       echo "== Application $app"
-      echo "$app's path $path has no kustomization file, so nothing here checks it."
+      echo "$app has a source with no chart, kustomize block, path or ref, so nothing here checks it."
       failed="$failed app/$app"
     fi
   done <<< "$sources"
