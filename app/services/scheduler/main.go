@@ -41,7 +41,8 @@ func main() {
 	defer db.Close()
 
 	// Internal service URLs. Abandoned orders are cancelled through order-service
-	// and their stock released through inventory-service.
+	// and their stock released through inventory-service, and expire_reservations
+	// fulfils and releases reservations through inventory-service.
 	services = map[string]string{
 		"order":     requireEnv("ORDER_SERVICE_URL"),
 		"inventory": requireEnv("INVENTORY_SERVICE_URL"),
@@ -237,31 +238,31 @@ func settleReservations(ctx context.Context) {
 		return
 	}
 
-	fulfilled, released := 0, 0
+	// Each call answers how many reservations it claimed, under "fulfilled"
+	// or "released". A call that claims none, because another run or caller
+	// got there first, adds nothing.
+	settled := map[string]int{}
 	for i, o := range orders {
 		if ctx.Err() != nil {
 			log.Printf("expire_reservations: shutting down, %d orders left to settle on the next run", len(orders)-i)
 			break
 		}
-		path := "/fulfil"
+		path, outcome := "/fulfil", "fulfilled"
 		if o.status == "cancelled" {
-			path = "/release"
+			path, outcome = "/release", "released"
 		}
+		var got map[string]int
 		code, err := callService(ctx, http.MethodPost, services["inventory"]+path,
-			map[string]interface{}{"order_id": o.id})
+			map[string]interface{}{"order_id": o.id}, &got)
 		if err != nil || code != http.StatusOK {
 			log.Printf("expire_reservations: %s for %s order #%d failed (status %d): %v", path, o.status, o.id, code, err)
 			continue
 		}
-		if path == "/fulfil" {
-			fulfilled++
-		} else {
-			released++
-		}
+		settled[outcome] += got[outcome]
 	}
 
-	if fulfilled+released > 0 {
-		log.Printf("Settled reservations: %d orders fulfilled, %d released", fulfilled, released)
+	if settled["fulfilled"]+settled["released"] > 0 {
+		log.Printf("Settled reservations: %d fulfilled, %d released", settled["fulfilled"], settled["released"])
 	}
 }
 
@@ -322,9 +323,9 @@ func expireReservations(ctx context.Context) {
 // expireReservation marks one reservation expired and returns its stock, in
 // one transaction. The UPDATE claims the reservation only while it is still
 // active, so when two runs overlap, or inventory-service releases it first,
-// the stock is returned once. It checks the order again, so an order
-// confirmed since the job listed it keeps its stock. It reports whether this
-// call returned it. A cancelled ctx rolls the transaction back, leaving the
+// the stock is returned once. It checks the order again, as of the claim's
+// own snapshot, so an order confirmed before the run keeps its stock. It
+// reports whether this call returned it. A cancelled ctx rolls the transaction back, leaving the
 // reservation active.
 func expireReservation(ctx context.Context, id int) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
@@ -395,7 +396,7 @@ func detectAbandonedOrders(ctx context.Context) {
 		// Cancel through order-service's state machine, which writes the
 		// order_events row and publishes order.status_changed
 		code, err := callService(ctx, http.MethodPut, services["order"]+"/status",
-			map[string]interface{}{"order_id": id, "new_status": "cancelled"})
+			map[string]interface{}{"order_id": id, "new_status": "cancelled"}, nil)
 		if err != nil || code != http.StatusOK {
 			log.Printf("abandoned_carts: cancelling order #%d failed (status %d): %v", id, code, err)
 			continue
@@ -404,7 +405,7 @@ func detectAbandonedOrders(ctx context.Context) {
 		// Release the reserved stock. If this fails, expire_reservations
 		// releases it on its next run, as for any cancelled order.
 		code, err = callService(ctx, http.MethodPost, services["inventory"]+"/release",
-			map[string]interface{}{"order_id": id})
+			map[string]interface{}{"order_id": id}, nil)
 		if err != nil || code != http.StatusOK {
 			log.Printf("abandoned_carts: releasing stock for order #%d failed (status %d): %v", id, code, err)
 		}
@@ -485,9 +486,10 @@ func cleanupOldEvents(ctx context.Context) {
 }
 
 // callService sends a JSON request to another service and returns the status
-// code. The backends require X-User-Email, so the scheduler names itself, and
-// role service lets it act on any customer's order.
-func callService(ctx context.Context, method, url string, body interface{}) (int, error) {
+// code. When out is not nil, a 2xx response's JSON body is decoded into it.
+// The backends require X-User-Email, so the scheduler names itself, and role
+// service lets it act on any customer's order.
+func callService(ctx context.Context, method, url string, body, out interface{}) (int, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return 0, err
@@ -504,6 +506,11 @@ func callService(ctx context.Context, method, url string, body interface{}) (int
 		return 0, err
 	}
 	defer resp.Body.Close()
+	if out != nil && resp.StatusCode/100 == 2 {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return resp.StatusCode, err
+		}
+	}
 	io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode, nil
 }

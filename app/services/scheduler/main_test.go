@@ -345,7 +345,7 @@ func TestCallService(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			code, err := callService(context.Background(), http.MethodPut, tt.url, map[string]int{"order_id": 1})
+			code, err := callService(context.Background(), http.MethodPut, tt.url, map[string]int{"order_id": 1}, nil)
 			if (err != nil) != tt.wantErr || code != tt.wantCode {
 				t.Fatalf("callService = %d, %v; want %d, err %v", code, err, tt.wantCode, tt.wantErr)
 			}
@@ -356,6 +356,28 @@ func TestCallService(t *testing.T) {
 	got := <-headers
 	if got.Get("X-User-Email") != "scheduler" || got.Get("X-User-Role") != "service" || got.Get("Content-Type") != "application/json" {
 		t.Errorf("headers = %v", got)
+	}
+}
+
+// #134: callService decodes a 2xx body into out, and leaves out alone on an
+// error status, so a caller never counts what a failed call did not do.
+func TestCallServiceDecodes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fail" {
+			http.Error(w, `{"error":"stock update failed"}`, http.StatusInternalServerError)
+			return
+		}
+		io.WriteString(w, `{"order_id":7,"fulfilled":2}`)
+	}))
+	defer srv.Close()
+
+	var got map[string]int
+	if code, err := callService(context.Background(), http.MethodPost, srv.URL+"/fulfil", nil, &got); err != nil || code != http.StatusOK || got["fulfilled"] != 2 {
+		t.Errorf("callService = %d, %v, %v; want 200 and fulfilled 2", code, err, got)
+	}
+	got = nil
+	if code, err := callService(context.Background(), http.MethodPost, srv.URL+"/fail", nil, &got); err != nil || code != http.StatusInternalServerError || got != nil {
+		t.Errorf("callService = %d, %v, %v; want 500 and nothing decoded", code, err, got)
 	}
 }
 
@@ -643,8 +665,9 @@ func TestExpireReservationsQueryErrors(t *testing.T) {
 }
 
 // #134: a reservation whose order has left pending is held. Neither the list
-// of expired reservations nor the claim of one may take it, so an order
-// confirmed between the two keeps its stock too.
+// of expired reservations nor the claim of one may take it. The claim checks
+// the order again as of its own snapshot, so an order confirmed before the
+// run keeps its stock.
 func TestExpireReservationsHoldsOrdersPastPending(t *testing.T) {
 	held := sqlText("AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = reservations.order_id AND orders.status <> 'pending')")
 	mock := mockDB(t)
@@ -674,32 +697,51 @@ func TestExpireReservationsHoldsOrdersPastPending(t *testing.T) {
 
 // #134: each run settles the active reservations of orders that have moved
 // on. A shipped or delivered order's go to inventory's /fulfil and a
-// cancelled order's to /release, as the scheduler with role service. A call
-// that fails is logged and left for the next run.
+// cancelled order's to /release, as the scheduler. The log counts the
+// reservations inventory says it claimed, not the calls, so a call that
+// finds them already settled adds nothing. A call that fails is logged and
+// left for the next run.
 func TestSettleReservations(t *testing.T) {
 	settle := sqlText("SELECT DISTINCT r.order_id, o.status FROM reservations r JOIN orders o ON o.id = r.order_id") +
 		".*" + sqlText("WHERE r.status = 'active' AND o.status IN ('shipped', 'delivered', 'cancelled')")
+	type reply struct{ code, settled int }
 	tests := []struct {
-		name     string
-		orders   [][2]interface{} // order id, status
-		failFor  int              // order whose inventory call answers 500
-		want     []string         // inventory calls, as "path order"
-		wantLogs string
+		name      string
+		orders    [][2]interface{} // order id, status
+		replies   map[int]reply    // by order id. Default: 200, 1 settled
+		want      []string         // inventory calls, as "path order"
+		wantLogs  string
+		noSettled bool // no "Settled" line at all
 	}{
 		{
 			name:     "fulfils shipped and delivered, releases cancelled",
 			orders:   [][2]interface{}{{1, "shipped"}, {2, "delivered"}, {3, "cancelled"}},
+			replies:  map[int]reply{1: {http.StatusOK, 2}},
 			want:     []string{"/fulfil 1", "/fulfil 2", "/release 3"},
-			wantLogs: "Settled reservations: 2 orders fulfilled, 1 released",
+			wantLogs: "Settled reservations: 3 fulfilled, 1 released",
+		},
+		{
+			name:     "counts what inventory claimed, not the calls",
+			orders:   [][2]interface{}{{1, "shipped"}, {2, "delivered"}},
+			replies:  map[int]reply{1: {http.StatusOK, 0}},
+			want:     []string{"/fulfil 1", "/fulfil 2"},
+			wantLogs: "Settled reservations: 1 fulfilled, 0 released",
+		},
+		{
+			name:      "nothing claimed, nothing logged",
+			orders:    [][2]interface{}{{1, "shipped"}},
+			replies:   map[int]reply{1: {http.StatusOK, 0}},
+			want:      []string{"/fulfil 1"},
+			noSettled: true,
 		},
 		{
 			name:     "a failed call is logged and the rest go on",
 			orders:   [][2]interface{}{{1, "shipped"}, {2, "delivered"}},
-			failFor:  1,
+			replies:  map[int]reply{1: {http.StatusInternalServerError, 0}},
 			want:     []string{"/fulfil 1", "/fulfil 2"},
 			wantLogs: "/fulfil for shipped order #1 failed (status 500)",
 		},
-		{name: "nothing to settle", want: nil},
+		{name: "nothing to settle", want: nil, noSettled: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -709,30 +751,50 @@ func TestSettleReservations(t *testing.T) {
 				rows.AddRow(o[0], o[1])
 			}
 			mock.ExpectQuery(settle).WillReturnRows(rows)
-			calls := fakeBackends(t, func(service string, orderID int) int {
-				if orderID == tt.failFor {
-					return http.StatusInternalServerError
+
+			// Answers as inventory's /fulfil and /release do: the count it
+			// claimed, under "fulfilled" or "released"
+			var mu sync.Mutex
+			var got []string
+			inventory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					OrderID int `json:"order_id"`
 				}
-				return http.StatusOK
-			})
+				json.NewDecoder(r.Body).Decode(&req)
+				if r.Method != http.MethodPost || r.Header.Get("X-User-Email") != "scheduler" {
+					t.Errorf("%s %s as %q, want a POST as the scheduler", r.Method, r.URL.Path, r.Header.Get("X-User-Email"))
+				}
+				mu.Lock()
+				got = append(got, fmt.Sprintf("%s %d", r.URL.Path, req.OrderID))
+				mu.Unlock()
+				rep, ok := tt.replies[req.OrderID]
+				if !ok {
+					rep = reply{http.StatusOK, 1}
+				}
+				w.WriteHeader(rep.code)
+				outcome := map[string]string{"/fulfil": "fulfilled", "/release": "released"}[r.URL.Path]
+				json.NewEncoder(w).Encode(map[string]int{"order_id": req.OrderID, outcome: rep.settled})
+			}))
+			t.Cleanup(inventory.Close)
+			orig := services
+			services = map[string]string{"inventory": inventory.URL}
+			t.Cleanup(func() { services = orig })
 			var logs bytes.Buffer
 			log.SetOutput(&logs)
 			t.Cleanup(func() { log.SetOutput(io.Discard) })
 
 			settleReservations(context.Background())
 
-			var got []string
-			for _, c := range calls() {
-				if c.Service != "inventory" || c.Method != http.MethodPost || c.User != "scheduler" {
-					t.Errorf("call %+v, want a POST to inventory as the scheduler", c)
-				}
-				got = append(got, fmt.Sprintf("%s %v", c.Path, c.Body["order_id"]))
-			}
+			mu.Lock()
+			defer mu.Unlock()
 			if strings.Join(got, ",") != strings.Join(tt.want, ",") {
 				t.Errorf("inventory calls = %v, want %v", got, tt.want)
 			}
 			if !strings.Contains(logs.String(), tt.wantLogs) {
 				t.Errorf("logs = %q, want %q", logs.String(), tt.wantLogs)
+			}
+			if tt.noSettled && strings.Contains(logs.String(), "Settled") {
+				t.Errorf("logs = %q, want no Settled line", logs.String())
 			}
 		})
 	}
