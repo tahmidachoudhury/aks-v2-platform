@@ -63,7 +63,112 @@ The service images must already be in ACR. `app.yml` pushes them from main, or `
 
 ## Architecture diagram
 
-_Written under P10-09 (#105)._
+One diagram of the whole platform: the network path in, the cluster's namespaces, the data and messaging, and how a change in Git reaches the cluster. Solid arrows carry requests, data and deploys. Dotted arrows are control and supporting paths: scaling, secrets, snapshots, certificate checks, logs, the kubelet's image pulls from ACR, and the one egress IP the Service Bus firewall allows.
+
+```mermaid
+flowchart TB
+  user(["Customer or admin"])
+  dev(["Developer"])
+  le(["Let's Encrypt"])
+  nr(["New Relic"])
+
+  subgraph gh["GitHub: this repo"]
+    main["main branch"]
+    appwf["app.yml: test, build, Trivy scan, push"]
+    infrawf["infra.yml: plan, persistent apply after two approvals"]
+    manwf["manifests.yml: validate k8s and argocd"]
+    bump["Bump App: pull request that pins the tag"]
+  end
+
+  subgraph persistent["Azure, persistent root: never destroyed"]
+    acr[("ACR Basic")]
+    kv[("Key Vault")]
+    dns["Public DNS zone"]
+    pip["Traefik public IP"]
+  end
+
+  subgraph platformroot["Azure, platform root: applied each morning, destroyed each evening"]
+    lb["Standard Load Balancer: inbound and outbound rules"]
+    sb[("Service Bus Standard: order-events queue and dead-letter queue")]
+    la[("Log Analytics: control plane logs")]
+    pe["Private endpoints in snet-private-endpoints"]
+    subgraph aks["AKS in snet-aks-nodes: system pool, NAP general and spot pools, zones 1 to 3"]
+      subgraph argocdns["argocd"]
+        argo["Argo CD: root app of apps, sync waves"]
+      end
+      subgraph platformns["platform"]
+        traefik["Traefik"]
+        certm["cert-manager"]
+        extdns["ExternalDNS"]
+        eso["External Secrets Operator"]
+        reloader["Reloader"]
+        keda["KEDA"]
+        otel["OpenTelemetry Collector"]
+      end
+      subgraph appsns["apps"]
+        gw["api-gateway"]
+        svcs["order, inventory, payment, notification, shipping, dashboard-api"]
+        worker["worker"]
+        sched["scheduler"]
+        mig["db-migrate Job"]
+      end
+      subgraph datans["data"]
+        pg[("Postgres StatefulSet, 20Gi ZRS disk")]
+        redis[("Redis StatefulSet, 10Gi ZRS disk")]
+        snap["Hourly snapshot CronJob"]
+      end
+    end
+  end
+
+  %% Request path
+  user -->|HTTPS| pip
+  pip --> lb --> traefik --> gw
+  gw -->|"/api/*"| svcs
+  gw -->|rate limits| redis
+  svcs --> pg
+  sched --> pg
+  mig -->|schema| pg
+  snap -.->|VolumeSnapshots| pg
+
+  %% Messaging
+  svcs -->|"order, payment and shipping events"| sb
+  sb -->|PeekLock| worker
+  lb -.->|"outbound rule: the one egress IP the Service Bus firewall allows"| sb
+  keda -.->|"reads queue depth, scales"| worker
+
+  %% Secrets, DNS and TLS
+  eso -->|workload identity| pe
+  pe --> kv
+  eso -.->|Kubernetes Secrets| appsns
+  reloader -.->|restarts readers of a changed Secret| appsns
+  extdns -->|A records| dns
+  certm -->|orders certificates| le
+  le -.->|"HTTP-01 challenge"| traefik
+
+  %% Observability
+  otel -->|OTLP| nr
+  aks -.->|"kube-audit-admin, guard"| la
+
+  %% CI/CD
+  dev -->|"pull request, three gates"| main
+  main -->|"app/services change"| appwf
+  main -->|"infra change"| infrawf
+  main -->|"k8s or argocd change"| manwf
+  appwf -->|"push tag, OIDC, AcrPush"| acr
+  appwf --> bump
+  bump -->|"pins newTag, merges itself"| main
+  infrawf -->|"OpenTofu, OIDC"| persistent
+  dev -->|"make up and make down"| platformroot
+
+  %% GitOps
+  argo -->|polls| main
+  argo -->|syncs| platformns
+  argo -->|syncs| appsns
+  argo -->|syncs| datans
+  acr -.->|kubelet AcrPull| appsns
+```
+
+The detail behind each part is in the sections below and in [k8s](k8s/README.md), [infra](infra/README.md) and [argocd](argocd/README.md).
 
 ## Architecture decisions
 
