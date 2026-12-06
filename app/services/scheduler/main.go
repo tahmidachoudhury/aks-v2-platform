@@ -584,13 +584,17 @@ func callService(ctx context.Context, method, url string, body, out interface{})
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	// Read the body to the end on every return, a decode error included, so
+	// the connection goes back to the pool rather than being closed
+	defer func() {
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}()
 	if out != nil && resp.StatusCode/100 == 2 {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 			return resp.StatusCode, err
 		}
 	}
-	io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode, nil
 }
 

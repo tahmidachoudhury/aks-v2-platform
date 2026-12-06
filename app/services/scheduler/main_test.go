@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -416,6 +417,35 @@ func TestCallServiceDecodes(t *testing.T) {
 	got = nil
 	if code, err := callService(context.Background(), http.MethodPost, srv.URL+"/fail", nil, &got); err != nil || code != http.StatusInternalServerError || got != nil {
 		t.Errorf("callService = %d, %v, %v; want 500 and nothing decoded", code, err, got)
+	}
+}
+
+// A 2xx body that fails to decode is still read to the end, so its
+// connection is reused rather than closed. The decoder stops at the bad JSON
+// after its first read. With a body of a few KB, closing it unread still let
+// the connection be reused in most runs, so the body is 1 MiB, which an
+// unread close never leaves reusable.
+func TestCallServiceReusesConnectionAfterDecodeError(t *testing.T) {
+	var conns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "not json"+strings.Repeat(" ", 1<<20))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	for i := 0; i < 3; i++ {
+		var got map[string]int
+		if code, err := callService(context.Background(), http.MethodPost, srv.URL, nil, &got); err == nil || code != http.StatusOK {
+			t.Fatalf("callService = %d, %v; want 200 and a decode error", code, err)
+		}
+	}
+	if n := conns.Load(); n != 1 {
+		t.Errorf("opened %d connections for 3 calls, want 1", n)
 	}
 }
 
