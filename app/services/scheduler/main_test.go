@@ -800,13 +800,15 @@ func TestSettleReservations(t *testing.T) {
 	}
 }
 
-// #134: the expire_reservations job settles first, then expires.
+// #134: the expire_reservations job expires first, needing only the
+// database, then settles through inventory-service. sqlmock matches the
+// queries in order.
 func TestReconcileReservations(t *testing.T) {
 	mock := mockDB(t)
-	mock.ExpectQuery(sqlText("SELECT DISTINCT r.order_id, o.status FROM reservations r")).
-		WillReturnRows(sqlmock.NewRows([]string{"order_id", "status"}))
 	mock.ExpectQuery(sqlText("SELECT id FROM reservations")).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery(sqlText("SELECT DISTINCT r.order_id, o.status FROM reservations r")).
+		WillReturnRows(sqlmock.NewRows([]string{"order_id", "status"}))
 	fakeBackends(t, func(string, int) int { return http.StatusOK })
 
 	reconcileReservations(context.Background())

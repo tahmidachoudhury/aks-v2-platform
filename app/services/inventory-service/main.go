@@ -322,6 +322,10 @@ func handleReserve(w http.ResponseWriter, r *http.Request) {
 
 	expiresAt := time.Now().Add(15 * time.Minute)
 
+	// Lock the products by id, the order /fulfil and /release lock them in
+	// (settleReservations in this file), so a reserve and a settle that
+	// share products cannot deadlock
+	sort.Slice(req.Items, func(i, j int) bool { return req.Items[i].ProductID < req.Items[j].ProductID })
 	for _, item := range req.Items {
 		// Check available stock with row lock
 		var stock, reserved int

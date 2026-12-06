@@ -191,12 +191,15 @@ func runEvery(ctx context.Context, interval time.Duration, name string, fn func(
 }
 
 // reconcileReservations is the expire_reservations job, which keeps the name
-// its span and the runbooks use. It settles the reservations of orders that
-// have moved on, then expires those of orders still pending (#134).
+// its span and the runbooks use (#134). It expires the reservations of orders
+// still pending first, which needs only the database, then settles those of
+// orders that have moved on through inventory-service. The two take different
+// reservations, so the order changes no result, and a slow inventory-service
+// cannot hold expiry up.
 func reconcileReservations(ctx context.Context) {
-	settleReservations(ctx)
+	expireReservations(ctx)
 	if ctx.Err() == nil {
-		expireReservations(ctx)
+		settleReservations(ctx)
 	}
 }
 

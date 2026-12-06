@@ -75,6 +75,24 @@ func TestHandleReserve(t *testing.T) {
 			},
 		},
 		{
+			// #134: the items are locked in product id order whatever order
+			// they arrive in, the order /fulfil and /release use, so a
+			// reserve and a settle sharing products cannot deadlock.
+			// sqlmock matches the expectations in order.
+			name: "locks products in id order", method: http.MethodPost, want: http.StatusCreated,
+			body: `{"order_id":7,"items":[{"product_id":"p2","quantity":1},{"product_id":"p1","quantity":2}]}`,
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin()
+				expectStock(mock, "p1", 10, 3)
+				mock.ExpectExec(sqlText("UPDATE products SET reserved = reserved + $1")).WithArgs(2, "p1").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec(sqlText("INSERT INTO reservations")).WithArgs(7, "p1", 2, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(1, 1))
+				expectStock(mock, "p2", 1, 0)
+				mock.ExpectExec(sqlText("UPDATE products SET reserved = reserved + $1")).WithArgs(1, "p2").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec(sqlText("INSERT INTO reservations")).WithArgs(7, "p2", 1, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(1, 1))
+				mock.ExpectCommit()
+			},
+		},
+		{
 			name: "unknown product", method: http.MethodPost, body: twoItems, want: http.StatusNotFound,
 			setup: func(mock sqlmock.Sqlmock) {
 				mock.ExpectBegin()
