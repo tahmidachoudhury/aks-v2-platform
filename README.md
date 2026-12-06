@@ -104,7 +104,15 @@ _Written under P10-04 (#100)._
 
 ## Scaling
 
-_Written under P10-05 (#101)._
+| Workload | Scaler | Metric | Replicas |
+| --- | --- | --- | --- |
+| api-gateway | HPA | CPU, 70% of request | 2 to 4 |
+| order, inventory, payment, shipping | HPA | CPU, 70% of request | 2 to 3 |
+| notification, dashboard-api | HPA | CPU, 70% of request | 1 to 2 |
+| worker | KEDA | Active messages on the queue, 5 per replica | 1 to 5 |
+| scheduler, Postgres, Redis | None | Fixed | 1 |
+
+The scheduler, Postgres and Redis stay at one because a second copy would double-run jobs or split the data. Under load in [P6-09](https://github.com/tahmidachoudhury/aks-v2-platform/issues/70), api-gateway's HPA scaled from 2 to 3 and KEDA took the worker from 1 to 5 on a 390-message backlog. In [P9-04](docs/drills.md#p9-04-test-a-zero-downtime-rollout-under-load), 0 of 113,410 requests failed at a steady load. Postgres connections break first, not CPU. At the HPA maximums the pools can open 315 of the 347 connections the services may use, and several rollouts at once can pass that. The test results and the limits after that are in [docs/scaling.md](docs/scaling.md).
 
 ## Database migrations
 
