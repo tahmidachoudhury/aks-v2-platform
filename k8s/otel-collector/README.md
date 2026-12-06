@@ -279,7 +279,7 @@ Compare the result with the estimate in [Keeping ingest small](#keeping-ingest-s
 
 ## Validate
 
-Offline, from the repo root. `.github/workflows/manifests.yml` builds this folder and renders the Argo CD Application on every pull request. It doesn't render the chart, so run the rest by hand after any change here:
+Offline, from the repo root. On every pull request, `.github/workflows/manifests.yml` builds this folder, renders the Argo CD Application, renders both releases with their values files and checks them with kubeconform. It doesn't run the collector's own config check, so run the rest by hand after any change here:
 
 ```bash
 helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts

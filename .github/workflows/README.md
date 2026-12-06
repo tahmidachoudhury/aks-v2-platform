@@ -61,18 +61,35 @@ Each push to main diffs only its own commits, so the next push doesn't rebuild a
 run failed, for example on a Trivy DB rate limit. To recover, use "Re-run failed jobs", or a manual
 run, which builds every service.
 
-`manifests.yml` builds every kustomization that isn't a Component. It runs `helm lint --strict` on
-the `argocd/apps` chart and renders it with `values.example.yaml`. It checks each output with
-kubeconform against the Kubernetes schemas for the cluster's version and the CRDs catalog, both
-pinned to a commit in the workflow. Every check runs, then the job fails if any did.
+`manifests.yml` runs `.github/scripts/validate-manifests.sh`, which checks what Argo CD applies. The
+script:
 
-It runs on every pull request with no paths filter, so the `manifests-gate` job reports on each one
-and is a required check. It also runs on a push to main that changes `k8s/`, `argocd/` or
-`manifests.yml` itself.
+1. Builds every kustomization that isn't a Component.
+2. Runs `helm lint --strict` on the `argocd/apps` chart and renders it with `values.example.yaml`.
+3. Builds each Application's sources from that render, the way Argo CD does.
+
+A source with a `kustomize` block is built after its images and patches are applied, so a base
+change that breaks an inline patch fails. A patch can break three ways: it errors, as when the
+worker's Service Bus trigger moves off index 0; its target matches no resource, which kustomize
+would skip in silence; or it leaves one of the bases' `*_FROM_ARGOCD` or `ACR_LOGIN_SERVER`
+placeholders in the output. Each chart is pulled at the version its Application pins and rendered with its `k8s/<name>`
+values file and `valuesObject`. A value the chart's schema refuses, or one that renders an invalid
+manifest, fails. traefik, cert-manager and the OpenTelemetry Collector refuse an unknown key. The
+other charts ignore one, as Argo CD would.
+
+The script checks each output with kubeconform against the Kubernetes schemas for the cluster's
+version and the CRDs catalog, both pinned to a commit in the script. Those schemas have none for
+CustomResourceDefinition, so the CRDs the charts install are skipped. Every check runs, then the job
+fails if any did. A field in an Application that the script can't apply also fails. To run the same
+checks, run the script from the repo root. It needs kustomize, helm, kubeconform, yq and jq.
+
+The workflow runs on every pull request with no paths filter, so the `manifests-gate` job reports on
+each one and is a required check. It also runs on a push to main that changes `k8s/`, `argocd/`,
+`manifests.yml` or the script.
 
 kustomize, kubeconform and helm are release binaries pinned by version and SHA256. kustomize and
-helm use the versions Argo CD bundles. Each component README gives the command to run the same
-check on its own folder.
+helm use the versions Argo CD bundles. Charts are pinned by version in their Applications. Each
+component README gives the command to run the same check on its own folder.
 
 `infra.yml` finds which OpenTofu roots under `infra` a pull request or a push to main changed. A
 root changes with its own folder or any module it calls. Each one gets `tofu fmt -check`,

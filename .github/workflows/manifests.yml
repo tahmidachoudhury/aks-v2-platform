@@ -1,5 +1,8 @@
-# Builds every kustomization that isn't a Component and renders the argocd/apps
-# chart, then checks the output with kubeconform against pinned Kubernetes
+# Checks what Argo CD applies with .github/scripts/validate-manifests.sh: every
+# kustomization that isn't a Component, the argocd/apps chart, and each
+# Application's sources as Argo CD renders them, with their inline kustomize
+# images and patches and their charts at the pinned versions with this repo's
+# values files. kubeconform checks the output against pinned Kubernetes
 # schemas and the CRDs catalog. It runs on every pull request with no paths
 # filter (D6), so manifests-gate reports on each one and the ruleset can require
 # it (P8-07). It needs no Azure identity.
@@ -13,6 +16,7 @@ on:
       - "k8s/**"
       - "argocd/**"
       - ".github/workflows/manifests.yml"
+      - ".github/scripts/validate-manifests.sh"
 
 permissions:
   contents: read
@@ -47,16 +51,7 @@ jobs:
       KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
       HELM_VERSION: v4.3.1
       HELM_SHA256: 0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b
-      # The schemas are pinned too, so every run checks against the same ones.
-      # Bump K8S_VERSION and the kubernetes-json-schema commit by hand when the
-      # cluster moves to a new minor version (kubernetes_version in
-      # infra/platform), and the CRDs catalog commit when an operator upgrade
-      # brings a new CRD version. The component READMEs repeat these in their
-      # Validate commands, so update them too. This lists every file to change:
-      #   grep -rlE 'e62c03bd5a52|b50f3fbc4516|kubernetes-version 1\.37' k8s argocd .github
-      K8S_VERSION: 1.37.0
-      K8S_SCHEMAS: https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json
-      CRDS_CATALOG: https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json
+      # The Kubernetes version and schema pins are in the script.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,7 +67,7 @@ jobs:
             "$KUSTOMIZE_SHA256" kustomize.tar.gz \
             "$KUBECONFORM_SHA256" kubeconform.tar.gz \
             "$HELM_SHA256" helm.tar.gz | sha256sum -c -
-          mkdir bin kubeconform-cache
+          mkdir bin
           tar xzf kustomize.tar.gz -C bin kustomize
           tar xzf kubeconform.tar.gz -C bin kubeconform
           tar xzf helm.tar.gz -C bin --strip-components 1 linux-amd64/helm
@@ -80,61 +75,13 @@ jobs:
           bin/kustomize version
           bin/kubeconform -v
           bin/helm version --short
+          yq --version
+          jq --version
 
-      # Each kustomization in Git is checked on its own, so the log names the one
-      # that failed. Components are skipped: they build only inside the bases
-      # that list them. Then helm lint --strict, and the chart rendered with its
-      # example values. Every check runs, even after one fails, and the step
-      # fails at the end if any did: a build or render error, a kustomization
-      # that renders nothing, or a schema error. Schemas are fetched once into
-      # the cache.
-      - name: Validate kustomizations and the argocd/apps chart
-        run: |
-          conform() {
-            kubeconform -strict -summary -cache "$RUNNER_TEMP/kubeconform-cache" \
-              -kubernetes-version "$K8S_VERSION" \
-              -schema-location "$K8S_SCHEMAS" -schema-location "$CRDS_CATALOG" -
-          }
-          failed=
-          count=0
-          while IFS= read -r -d '' file; do
-            dir=$(dirname "$file")
-            if grep -Eq "^kind:[[:space:]]*(Component|\"Component\"|'Component')([[:space:]]+#.*)?[[:space:]]*$" "$file"; then
-              echo "== $dir: Component, built by the bases that use it"
-              continue
-            fi
-            count=$((count + 1))
-            echo "== $dir"
-            if ! out=$(kustomize build "$dir"); then
-              failed="$failed $dir"
-            elif [[ -z "$out" ]]; then
-              echo "$dir renders no resources."
-              failed="$failed $dir"
-            elif ! conform <<< "$out"; then
-              failed="$failed $dir"
-            fi
-          done < <(git ls-files -z -- ':(glob)**/kustomization.yaml' ':(glob)**/kustomization.yml' ':(glob)**/Kustomization')
-          if [[ $count -eq 0 ]]; then
-            echo "No kustomization found, other than Components."
-            failed="$failed (no-kustomization)"
-          fi
-
-          echo "== argocd/apps"
-          if ! helm lint --strict argocd/apps -f argocd/apps/values.example.yaml \
-            || ! out=$(helm template root argocd/apps -n argocd -f argocd/apps/values.example.yaml); then
-            failed="$failed argocd/apps"
-          elif [[ -z "$out" ]]; then
-            echo "argocd/apps renders no resources."
-            failed="$failed argocd/apps"
-          elif ! conform <<< "$out"; then
-            failed="$failed argocd/apps"
-          fi
-
-          if [[ -n "$failed" ]]; then
-            echo "Failed:$failed"
-            exit 1
-          fi
-          echo "All manifests are valid."
+      # Every check runs, even after one fails, and the step fails at the end if
+      # any did. The script's header says what it checks.
+      - name: Validate what Argo CD applies
+        run: .github/scripts/validate-manifests.sh
 
   # The required check. It runs even when validate fails or is skipped, and
   # passes only when validate passed.
