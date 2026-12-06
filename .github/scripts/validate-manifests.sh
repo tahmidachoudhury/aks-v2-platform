@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Checks what Argo CD applies, with no cluster and no Azure identity.
+# .github/workflows/manifests.yml runs it on every pull request. Run it from
+# the repo root to make the same checks locally. It needs kustomize, helm,
+# kubeconform, yq and jq on PATH. The workflow installs pinned kustomize,
+# helm and kubeconform; yq and jq come with the runner.
+#
+# 1. Every kustomization in Git that isn't a Component, as committed.
+#    Components build only inside the bases that list them.
+# 2. The argocd/apps chart: helm lint --strict, then a render with its
+#    example values.
+# 3. Each source of the Applications from step 2, as Argo CD applies it:
+#    - A path with a kustomize block is built in a copy of its folder after
+#      the block is applied the way Argo CD applies it: kustomize edit set
+#      image for each image, then the patches added to the kustomization's
+#      own. So a base change that breaks an inline patch fails here.
+#    - A chart is pulled at its pinned version and rendered with its value
+#      files, where $values is this checkout, then its valuesObject, which
+#      wins, as in Argo CD. CRDs are included.
+#    - A path with no kustomize block must be a kustomization, which step 1
+#      built.
+#    A field this script doesn't apply fails the check rather than being
+#    skipped, so the script grows with the Applications.
+#
+# Every output goes through kubeconform. Every check runs, even after one
+# fails, and the script exits 1 at the end if any did: a build or render
+# error, an output with no resources, or a schema error.
+set -euo pipefail
+
+# The schemas are pinned, so every run checks against the same ones. Bump
+# K8S_VERSION and the kubernetes-json-schema commit by hand when the cluster
+# moves to a new minor version (kubernetes_version in infra/platform), and
+# the CRDs catalog commit when an operator upgrade brings a new CRD version.
+# The component READMEs repeat these in their Validate commands, so update
+# them too. This lists every file to change:
+#   grep -rlE 'e62c03bd5a52|b50f3fbc4516|kubernetes-version 1\.37' k8s argocd .github
+K8S_VERSION=1.37.0
+K8S_SCHEMAS='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
+CRDS_CATALOG='https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+
+root=$PWD
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/kubeconform-cache" "$work/charts"
+# Helm keeps its config, repository cache and registry login here, so the
+# caller's own Helm setup can't change a render.
+export HELM_CACHE_HOME="$work/helm/cache" HELM_CONFIG_HOME="$work/helm/config" HELM_DATA_HOME="$work/helm/data"
+
+failed=
+
+# Schemas are fetched once per run into the cache. The pinned Kubernetes
+# schemas have none for CustomResourceDefinition, so the CRDs the charts
+# install are skipped by that one kind. A custom resource with no schema in
+# the catalog still fails.
+conform() {
+  kubeconform -strict -summary -cache "$work/kubeconform-cache" \
+    -kubernetes-version "$K8S_VERSION" \
+    -schema-location "$K8S_SCHEMAS" -schema-location "$CRDS_CATALOG" \
+    -skip apiextensions.k8s.io/v1/CustomResourceDefinition -
+}
+
+# check NAME COMMAND...: runs the command, then kubeconform on its output.
+# Records NAME as failed on a command error, an empty output or a schema
+# error.
+check() {
+  local name=$1 out
+  shift
+  if ! out=$("$@"); then
+    failed="$failed $name"
+  elif [[ -z "$out" ]]; then
+    echo "$name renders no resources."
+    failed="$failed $name"
+  elif ! conform <<< "$out"; then
+    failed="$failed $name"
+  fi
+}
+
+kustomization_file() {
+  local name
+  for name in kustomization.yaml kustomization.yml Kustomization; do
+    if [[ -f "$1/$name" ]]; then
+      printf '%s\n' "$1/$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# 1. Every kustomization in Git, as committed.
+count=0
+while IFS= read -r -d '' file; do
+  dir=$(dirname "$file")
+  if grep -Eq "^kind:[[:space:]]*(Component|\"Component\"|'Component')([[:space:]]+#.*)?[[:space:]]*$" "$file"; then
+    echo "== $dir: Component, built by the bases that use it"
+    continue
+  fi
+  count=$((count + 1))
+  echo "== $dir"
+  check "$dir" kustomize build "$dir"
+done < <(git ls-files -z -- ':(glob)**/kustomization.yaml' ':(glob)**/kustomization.yml' ':(glob)**/Kustomization')
+if [[ $count -eq 0 ]]; then
+  echo "No kustomization found, other than Components."
+  failed="$failed (no-kustomization)"
+fi
+
+# 2. The argocd/apps chart.
+echo "== argocd/apps"
+apps=
+if ! helm lint --strict argocd/apps -f argocd/apps/values.example.yaml \
+  || ! apps=$(helm template root argocd/apps -n argocd -f argocd/apps/values.example.yaml); then
+  failed="$failed argocd/apps"
+  apps=
+elif [[ -z "$apps" ]]; then
+  echo "argocd/apps renders no resources."
+  failed="$failed argocd/apps"
+elif ! conform <<< "$apps"; then
+  failed="$failed argocd/apps"
+fi
+
+# 3a. A path source with a kustomize block, built as Argo CD builds it.
+# Takes the Application's name and the source as JSON.
+build_kustomize_source() {
+  local app=$1 src=$2 path copy kfile image patches
+  path=$(jq -r .path <<< "$src")
+  copy=$(mktemp -d "$work/kustomize-$app.XXXX")
+  # The whole top-level folder, so the bases an overlay points at come too.
+  cp -R "$root/${path%%/*}" "$copy/" || return 1
+  kfile=$(kustomization_file "$copy/$path") || {
+    echo "$path has no kustomization file." >&2
+    return 1
+  }
+  while IFS= read -r image; do
+    (cd "$copy/$path" && kustomize edit set image "$image") || return 1
+  done < <(jq -r '.kustomize.images // [] | .[]' <<< "$src")
+  patches=$(jq -c '.kustomize.patches // empty' <<< "$src")
+  if [[ -n "$patches" ]]; then
+    PATCHES=$patches yq -i '.patches = (.patches // []) + env(PATCHES)' "$kfile" || return 1
+  fi
+  kustomize build "$copy/$path"
+}
+
+# 3b. A chart source, rendered as Argo CD renders it. Takes the
+# Application's name and namespace, and the source with the Application's
+# other sources by ref name, as JSON.
+render_chart_source() {
+  local app=$1 namespace=$2 src=$3 repo chart version release ref dir file
+  local -a values=()
+  repo=$(jq -r .src.repoURL <<< "$src")
+  chart=$(jq -r .src.chart <<< "$src")
+  version=$(jq -r .src.targetRevision <<< "$src")
+  release=$(jq -r --arg app "$app" '.src.helm.releaseName // $app' <<< "$src")
+
+  # A chart is pulled once per run, however many sources use it. A repoURL
+  # with no scheme is an OCI registry, as Argo CD reads it.
+  dir="$work/charts/$(tr -c 'A-Za-z0-9._-' _ <<< "$repo/$chart/$version")"
+  if [[ ! -d "$dir" ]]; then
+    mkdir "$dir"
+    if [[ "$repo" == *://* && "$repo" != oci://* ]]; then
+      helm pull "$chart" --repo "$repo" --version "$version" -d "$dir" >&2 || return 1
+    else
+      helm pull "oci://${repo#oci://}/$chart" --version "$version" -d "$dir" >&2 || return 1
+    fi
+  fi
+
+  while IFS= read -r file; do
+    ref=${file%%/*}
+    if [[ "$file" != \$*/* ]] || ! jq -e --arg ref "${ref#\$}" '.refs[$ref] | . != null and .chart == null' <<< "$src" >/dev/null; then
+      echo "$app: value file $file isn't \$<ref>/<path> on a Git source of this Application." >&2
+      return 1
+    fi
+    values+=(-f "$root/${file#*/}")
+  done < <(jq -r '.src.helm.valueFiles // [] | .[]' <<< "$src")
+  if jq -e '.src.helm.valuesObject' <<< "$src" >/dev/null; then
+    jq '.src.helm.valuesObject' <<< "$src" > "$dir/values-object-$release.json"
+    values+=(-f "$dir/values-object-$release.json")
+  fi
+
+  helm template "$release" "$dir"/*.tgz --namespace "$namespace" \
+    --kube-version "$K8S_VERSION" --include-crds "${values[@]}"
+}
+
+# 3. Each source of the rendered Applications. Each line is one source, with
+# its Application's name and namespace and the Application's sources by ref.
+sources=
+if [[ -n "$apps" ]] && ! sources=$(yq ea -o=json -I0 '[select(.kind == "Application")]' <<< "$apps" | jq -c '
+    .[] | .metadata.name as $app | .spec.destination.namespace as $ns
+    | (.spec.sources // [.spec.source]) as $srcs
+    | ($srcs | map(select(.ref) | {(.ref): .}) | add // {}) as $refs
+    | $srcs[] | {app: $app, ns: $ns, refs: $refs, src: .}'); then
+  echo "Couldn't read the Applications from the argocd/apps render."
+  failed="$failed argocd/apps-sources"
+  sources=
+fi
+if [[ -n "$sources" ]]; then
+  while IFS= read -r line; do
+    app=$(jq -r .app <<< "$line")
+    # The fields this script knows how to apply. Anything else fails.
+    unknown=$(jq -r '[(.src | keys - ["repoURL", "targetRevision", "chart", "path", "ref", "helm", "kustomize"]),
+      (.src.helm // {} | keys - ["releaseName", "valueFiles", "valuesObject"] | map("helm." + .)),
+      (.src.kustomize // {} | keys - ["images", "patches"] | map("kustomize." + .))] | flatten | join(", ")' <<< "$line")
+    if [[ -n "$unknown" ]]; then
+      echo "== Application $app"
+      echo "$app has fields this script doesn't apply: $unknown. Teach $0 to apply them."
+      failed="$failed app/$app"
+    elif jq -e '.src.chart' <<< "$line" >/dev/null; then
+      echo "== Application $app: chart $(jq -r '"\(.src.chart) \(.src.targetRevision), release \(.src.helm.releaseName // .app)"' <<< "$line")"
+      check "app/$app/$(jq -r '.src.helm.releaseName // .src.chart' <<< "$line")" \
+        render_chart_source "$app" "$(jq -r .ns <<< "$line")" "$line"
+    elif jq -e '.src.kustomize' <<< "$line" >/dev/null; then
+      echo "== Application $app: $(jq -r .src.path <<< "$line") with its kustomize block"
+      check "app/$app" build_kustomize_source "$app" "$(jq -c .src <<< "$line")"
+    elif path=$(jq -er '.src.path' <<< "$line") && ! kustomization_file "$path" >/dev/null; then
+      echo "== Application $app"
+      echo "$app's path $path has no kustomization file, so nothing here checks it."
+      failed="$failed app/$app"
+    fi
+  done <<< "$sources"
+fi
+
+if [[ -n "$failed" ]]; then
+  echo "Failed:$failed"
+  exit 1
+fi
+echo "All manifests are valid."

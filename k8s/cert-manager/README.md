@@ -113,4 +113,4 @@ kustomize build k8s/cert-manager | kubeconform -strict -summary -kubernetes-vers
   -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' -
 ```
 
-`.github/workflows/manifests.yml` checks the ClusterIssuers in this folder on every pull request, and the last command runs the same kubeconform check. It downloads the pinned schemas. CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ. A summary of `0 resource found` means the folder rendered nothing, which CI would fail.
+`.github/workflows/manifests.yml` renders the chart with `values.yaml` and checks the ClusterIssuers in this folder on every pull request, and the last command runs the same kubeconform check. It downloads the pinned schemas. CI uses kustomize v5.8.3 and kubeconform v0.8.0, and your versions can differ. A summary of `0 resource found` means the folder rendered nothing, which CI would fail.
