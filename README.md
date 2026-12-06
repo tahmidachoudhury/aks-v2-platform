@@ -116,7 +116,19 @@ _Written under P10-07 (#103)._
 
 ## Things to consider
 
-_Written under P10-08 (#104)._
+The brief's production scenarios, each answered at more length in [docs/things-to-consider.md](docs/things-to-consider.md):
+
+| Scenario | Short answer | Evidence |
+| --- | --- | --- |
+| [Postgres moves zone](docs/things-to-consider.md#a-postgres-pod-moves-to-another-zone) | An LRS disk would pin the pod to its zone. Our ZRS disk follows it | P9-09: back in another zone with its data in 43 s |
+| [Messages fail three times](docs/things-to-consider.md#messages-that-fail-three-times) | `max_delivery_count` is 3, so the third failure dead-letters the message for inspection or replay | P9-06: three deliveries in 0.2 s, then dead-lettered |
+| [payment-service down for two minutes](docs/things-to-consider.md#payment-service-goes-down-for-two-minutes) | No order lost today, since nothing on the order path calls it yet. Once the worker does, it must back off, or every event dead-letters | P9-07: orders returned 201 throughout and order 748 reached delivered |
+| [Add a column dashboard-api reads](docs/things-to-consider.md#adding-a-column-that-dashboard-api-reads) | Expand and contract over three releases, migration first | Designed. Only the baseline migration exists so far |
+| [Bad notification-service image](docs/things-to-consider.md#a-bad-notification-service-image) | Revert the bump in Git. The other eight are separate Applications. Argo CD's selfHeal undoes a `kubectl` rollback, and its poll adds about three minutes | P9-05: rolled back 580 s after the rollout failed, with no failed health check |
+| [Spot node pools](docs/things-to-consider.md#spot-node-pools) | Only the worker tolerates eviction. Postgres, Redis, the scheduler and the order path can't | P6: an eviction gave the worker about 1 s of grace |
+| [Logging cost](docs/things-to-consider.md#the-cost-of-logging) | Two control plane categories in Log Analytics, £0 to £4 a month, capped. Service logs would fit New Relic's free tier | Estimate, with prices checked on 6 December 2026 |
+| [Database password rotation](docs/things-to-consider.md#rotating-the-database-password) | Seven restart, not nine. A second role would avoid the failed connections | P9-08: exactly seven restarted, 22 s of failed connections |
+| [Single-zone disk, zone down](docs/things-to-consider.md#a-single-zone-disk-when-its-zone-goes-down) | We don't use one. ZRS by default, nodes in three zones | P9-09 |
 
 ---
 
