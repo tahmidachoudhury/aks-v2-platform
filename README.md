@@ -63,6 +63,10 @@ The service images must already be in ACR. `app.yml` pushes them from main, or `
 | :---: | :---: |
 | ![The AKS v2 Platform project board](docs/screenshots/readme/project-board.png) | ![Issue #84 with its closing note](docs/screenshots/readme/issue.png) |
 
+| An `infra.yml` run on main: after checks, it waits for a reviewer on `infra` before the refreshed plan and again before the apply ([run](https://github.com/tahmidachoudhury/aks-v2-platform/actions/runs/47826208204)) |
+| :---: |
+| ![infra.yml run waiting for review on the infra environment](docs/screenshots/readme/infra-pipeline.jpg) |
+
 ---
 
 ## Architecture diagram
