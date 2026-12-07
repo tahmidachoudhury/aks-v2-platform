@@ -431,22 +431,37 @@ jobs:
           persist-credentials: false
 
       # A re-run of an old run, or of only its apply, would apply old infra
-      # code over newer state. Main moving on by commits that leave infra and
-      # this workflow alone changes nothing here, so only a difference there
-      # stops the job. Markdown under infra doesn't count: a README-only merge
-      # starts no run, so stopping here would leave nothing to apply the code.
-      # Comparing trees needs only the tip of main, not history.
+      # code over newer state. So the job stops if main has changed the root's
+      # folder, a module it calls, infra/.tflint.hcl or this workflow since the
+      # run's commit, the same files that mark a root as changed in the
+      # changes job. A merge that leaves those alone, such as one to platform
+      # only, doesn't plan this root, so stopping here would leave nothing to
+      # apply its code. Markdown under infra doesn't count for the same
+      # reason: a README-only merge starts no run. The modules are read from
+      # this commit's .tf files. A merge that calls another module changes
+      # those files, which stops the job anyway. Comparing trees needs only
+      # the tip of main, not history.
       - &head-check
-        name: Check main has the same infra code as this commit
+        name: Check main has the same code for this root as this commit
         run: |
+          set -euo pipefail
           git fetch --no-tags --depth=1 origin main
-          if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- infra ':(exclude,glob)infra/**/*.md' .github/workflows/infra.yml; then
-            echo "main has changed infra code (not its Markdown) or infra.yml since this commit, so"
-            echo "this run would apply old code. Start a manual run of this workflow on main to"
-            echo "review and apply it."
+          # With no .tf files the check would compare none of the root's code,
+          # so it would pass on any change to it.
+          if ! compgen -G "infra/$ROOT/*.tf" > /dev/null; then
+            echo "infra/$ROOT has no .tf files, so there is nothing to compare."
             exit 1
           fi
-          echo "main has the same infra code as this commit."
+          mapfile -t modules < <(grep -ho 'source *= *"\.\./modules/[^"/]*' "infra/$ROOT"/*.tf \
+            | sed 's|.*"\.\./|infra/|' | sort -u)
+          paths=("infra/$ROOT" "${modules[@]}" infra/.tflint.hcl .github/workflows/infra.yml)
+          if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- "${paths[@]}" ':(exclude,glob)infra/**/*.md'; then
+            echo "main has changed infra/$ROOT, a module it calls, infra/.tflint.hcl or infra.yml"
+            echo "since this commit (Markdown aside), so this run would apply old code. Start a"
+            echo "manual run of this workflow on main to review and apply it."
+            exit 1
+          fi
+          echo "main has the same code for $ROOT as this commit: ${paths[*]}"
 
       - *setup-tofu
       - *mask
