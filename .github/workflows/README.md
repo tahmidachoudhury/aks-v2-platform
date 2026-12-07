@@ -105,8 +105,10 @@ job page. The second starts the apply, which plans again and stops unless its ac
 reviewed plan. Both jobs let the runner's IP through the Key Vault firewall and remove it at the
 end. They stop first if `KEY_VAULT_ALLOWED_IP_RANGES` is empty or differs from the vault's rules.
 They also stop on any change to `module.github_oidc` or the identity group, which CI can't write.
-Apply those by hand. CI never applies `platform`. Both jobs stop if main has changed `infra`, other
-than its Markdown, or `infra.yml` since the run's commit, so a re-run never applies old code.
+Apply those by hand. CI never applies `platform`. Both jobs stop if main has changed
+`infra/persistent`, a module it calls, `infra/.tflint.hcl` or `infra.yml` since the run's commit,
+other than Markdown, so a re-run never applies old code. A merge that changes only another root,
+such as `platform`, doesn't plan `persistent` and doesn't stop a run already waiting either.
 
 Only one review or apply runs at a time. GitHub keeps one running and one pending job, so a later
 run waits and a third replaces the pending one, which shows as cancelled. A job waiting for
