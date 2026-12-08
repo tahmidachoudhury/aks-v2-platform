@@ -60,7 +60,7 @@ resource "azurerm_storage_account" "state" {
   tags = local.tags
 
   # This account holds every root's state. Remove this line on purpose, and
-  # only at final teardown (P12-01).
+  # only at final teardown.
   lifecycle {
     prevent_destroy = true
   }
@@ -96,7 +96,7 @@ resource "azurerm_storage_container" "state" {
 
   # Every root's state lives in this container. The account's own
   # prevent_destroy doesn't cover it. Remove this line on purpose, and only
-  # at final teardown (P12-01).
+  # at final teardown.
   lifecycle {
     prevent_destroy = true
   }
