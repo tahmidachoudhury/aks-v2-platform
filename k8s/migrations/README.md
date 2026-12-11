@@ -39,7 +39,7 @@ The Job sits in its own Application, `migrations`, at wave 8, one wave before th
 
 **Day to day** each Application syncs on its own when its folder changes, so nothing orders a migration before a service in the same merge. The rule: **merge a migration before the release that needs it.** Expand/contract makes that safe, since every migration must already work with the running release ([Database migrations](../../docs/architecture-decisions.md#database-migrations)).
 
-**Why the inputs aren't hooks.** Argo CD leaves hooks out of an Application's sync status, and syncs automatically only when that status is OutOfSync. An Application made only of hooks always reads Synced and never syncs, even on a fresh cluster (Argo CD v3.6.1, `controller/state.go` and `autoSync` in `controller/appcontroller.go`). So the inputs are ordinary resources, and the ConfigMap name carries the hash of the SQL:
+**Why the inputs aren't hooks.** Argo CD leaves hooks out of an Application's sync status, and syncs automatically only when that status is OutOfSync. An Application made only of hooks always reads Synced and never syncs, even on a fresh cluster (Argo CD v3.6.6, `controller/state.go` and `autoSync` in `controller/appcontroller.go`). So the inputs are ordinary resources, and the ConfigMap name carries the hash of the SQL:
 
 - On a fresh cluster they are missing, so the Application is OutOfSync and syncs.
 - A new file changes the hash, so the new ConfigMap is missing and the Application syncs. The Job mounts the new name, and the old ConfigMap is pruned.
