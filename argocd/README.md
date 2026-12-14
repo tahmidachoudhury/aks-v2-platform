@@ -382,7 +382,7 @@ Proven on 26 Nov 2026: those managers, 10 of 10 unchanged for both Applications,
 
 ## Validate
 
-From the repo root. `.github/workflows/manifests.yml` checks this chart on every pull request, and the first three commands run its check. kubeconform downloads the pinned schemas. CI uses helm v4.3.1 and kubeconform v0.8.0, and your versions can differ:
+From the repo root. `.github/workflows/manifests.yml` checks this chart on every pull request, and the first three commands run its check. kubeconform downloads the pinned schemas. CI uses helm v4.3.3 and kubeconform v0.8.0, and your versions can differ:
 
 ```bash
 helm lint --strict argocd/apps -f argocd/apps/values.example.yaml

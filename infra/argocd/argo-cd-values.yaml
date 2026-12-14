@@ -1,4 +1,4 @@
-# Helm values for the argo-cd chart, version 10.17.1 (Argo CD v3.6.1), from
+# Helm values for the argo-cd chart, version 10.20.9 (Argo CD v3.6.6), from
 # https://argoproj.github.io/argo-helm. main.tf installs it and adds the
 # repository. Design: README.md.
 

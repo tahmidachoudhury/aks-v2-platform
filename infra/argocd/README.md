@@ -7,12 +7,12 @@
 | Resource | What |
 | --- | --- |
 | `kubernetes_namespace_v1.argocd` | The `argocd` namespace, Pod Security `restricted` like `apps`, `data` and `platform` |
-| `helm_release.argocd` | Chart `argo-cd` 10.17.1 (Argo CD v3.6.1) from `https://argoproj.github.io/argo-helm`, with [`argo-cd-values.yaml`](argo-cd-values.yaml) |
+| `helm_release.argocd` | Chart `argo-cd` 10.20.9 (Argo CD v3.6.6) from `https://argoproj.github.io/argo-helm`, with [`argo-cd-values.yaml`](argo-cd-values.yaml) |
 | `helm_release.root` | Chart `argocd-apps` 2.0.8 from the same repo. It holds one Application, `root`, which renders `argocd/apps` at `target_revision` |
 
 The root is a release of its own because Helm resolves every kind in a release before it installs any of them. The Application kind doesn't exist until the argo-cd release has installed its CRD.
 
-Argo CD 3.6 is the first release tested against Kubernetes 1.37, the cluster's version, per the tested versions table in Argo CD's installation docs. Chart 10.17.1 was published on 9 November 2026.
+Argo CD 3.6 is the first release tested against Kubernetes 1.37, the cluster's version, per the tested versions table in Argo CD's installation docs. Chart 10.20.9 was published on 10 December 2026. It brings Argo CD v3.6.6, which reports an HPA that can't fetch metrics as Progressing, not Degraded, for 2 minutes after its ScalingActive condition turns False. So a rollout no longer reads Degraded while the new pod waits for metrics (#249). An HPA that went inactive more than 2 minutes earlier, as after a longer scale to zero, still reads Degraded at once.
 
 State lives in the `argocd.tfstate` blob in the state account. It holds the client IDs and the subscription ID, like the persistent state.
 
@@ -92,7 +92,7 @@ tofu fmt -check infra/argocd
 # The repo's own Helm repository config, as infra/argocd uses, so a stale entry
 # in your own Helm config can't fail the render. Run from the repo root.
 export HELM_REPOSITORY_CONFIG="$PWD/.helm/repositories.yaml" HELM_REPOSITORY_CACHE="$PWD/.helm/cache"
-helm template argocd argo-cd --repo https://argoproj.github.io/argo-helm --version 10.17.1 \
+helm template argocd argo-cd --repo https://argoproj.github.io/argo-helm --version 10.20.9 \
   -n argocd -f infra/argocd/argo-cd-values.yaml > /tmp/argocd.yaml
 grep -c 'kind: Ingress' /tmp/argocd.yaml
 yq -N -r 'select(.kind == "Deployment" or .kind == "StatefulSet" or .kind == "Job") |
