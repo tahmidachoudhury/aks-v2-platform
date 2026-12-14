@@ -22,7 +22,7 @@ Argo CD installs what runs in it from Git, and GitHub Actions ships only the ser
 
 A walkthrough of the running platform: logging in and placing an order, Argo CD, the New Relic dashboard, then the project board, pull requests and an issue.
 
-https://github.com/user-attachments/assets/7387408b-0455-475e-b95e-dcd448134f2a
+https://github.com/user-attachments/assets/75ac7fdb-ec9e-4ef5-adf9-5061c741e7e0
 
 - **Rebuilt from Git every working day.** `make up` applies the platform root, then Argo CD. Argo CD brings up the rest in sync waves: node pools, secrets, ingress, data, migrations, then the nine services. `make down` removes it all each evening.
 - **Ships only what changed.** `app.yml` tests, builds and Trivy-scans each changed service and pushes it to ACR, tagged with its last commit. A GitHub App opens the pull request that pins the new tag, and Argo CD syncs that service.
