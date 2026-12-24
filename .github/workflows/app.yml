@@ -346,11 +346,19 @@ jobs:
     steps:
       # main as it is now, not this run's commit, so the pull request edits the
       # tags main pins today, and the full history to find each service's
-      # latest commit there. The scripts below come from main too.
+      # latest commit there.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
+
+      # This run's own scripts, so a re-run never mixes them with main's.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: run-commit
+          sparse-checkout: scripts/ci
           persist-credentials: false
 
       # One file per service whose push passed, named for the service and
@@ -377,12 +385,10 @@ jobs:
             if [ -n "$name" ]; then echo "::add-mask::$name"; fi
           done
 
-      # Writes "<tag> <service>" for each service to pin. The script's header
-      # says which it skips and why.
       - name: Choose the tags to pin
         env:
           ACR_NAME: ${{ secrets.ACR_NAME }}
-        run: ./scripts/ci/app-choose-tags-to-pin.sh
+        run: ./run-commit/scripts/ci/app-choose-tags-to-pin.sh
 
       # The same edit as make pin-images, for the chosen services only: sed
       # keeps the overlay's comments, which kustomize edit would drop. CI
@@ -432,7 +438,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: ./scripts/ci/app-open-bump-pr.sh
+        run: ./run-commit/scripts/ci/app-open-bump-pr.sh
 
       - name: Fail if a service wasn't pinned or another bump clashes
         if: env.UNPINNED != '' || env.OTHER_BUMPS != ''
