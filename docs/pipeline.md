@@ -23,8 +23,8 @@ Each workflow runs on main only for its own paths, signs in as its own identity,
 
 | Workflow | Runs on a push to main that changes | What happens on main | Identity |
 | --- | --- | --- | --- |
-| `app.yml` | `app/services/**` or `app.yml` | Builds, scans and pushes each changed service, then opens the bump pull request | `id-gh-app`, AcrPush only |
-| `infra.yml` | `infra/**` or `infra.yml` | Checks each changed root. Applies `persistent` only, after two approvals in the `infra` environment. Never applies `platform` | `id-gh-infra`, only from the `infra` environment |
+| `app.yml` | `app/services/**`, `app.yml` or its scripts, `scripts/ci/app-*.sh` | Builds, scans and pushes each changed service, then opens the bump pull request | `id-gh-app`, AcrPush only |
+| `infra.yml` | `infra/**`, `infra.yml` or its scripts, `scripts/ci/infra-*.sh` | Checks each changed root. Applies `persistent` only, after two approvals in the `infra` environment. Never applies `platform` | `id-gh-infra`, only from the `infra` environment |
 | `manifests.yml` | `k8s/**`, `argocd/**` or `manifests.yml` | Validates every kustomization and the `argocd/apps` chart. Deploys nothing | None |
 
 - An app change can't start an infra apply, and an infra change can't build an image. A change that touches both runs both workflows, each on its own part.

@@ -8,8 +8,9 @@ The longer steps in `app.yml` and `infra.yml` call Bash scripts in [`scripts/ci`
 by relative path, so each workflow reads as a list of steps. A script is named for the workflow
 that calls it, `app-*.sh` or `infra-*.sh`, and its header says which variables it reads and what it
 writes. A change to a workflow's scripts counts as a change to the workflow. `shellcheck.yml` runs a
-pinned shellcheck over `scripts/` and `.github/scripts` when a pull request or a push to main changes
-one. It has a paths filter, so it isn't a required check.
+pinned shellcheck over every `.sh` file under `scripts/` and `.github/scripts`. It runs on a pull
+request or a push to main that changes `scripts/**`, `.github/scripts/**` or `shellcheck.yml`
+itself. That paths filter means it isn't a required check.
 
 `app.yml` finds which `app/services` folders a pull request or a push to main changed. Each one
 gets gofmt, go vet and go test, a docker build tagged with the last commit that touched the folder,
