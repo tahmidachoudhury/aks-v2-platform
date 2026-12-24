@@ -4,6 +4,13 @@ GitHub Actions workflows for checks, image builds and scans for each Go service 
 OpenTofu plan and apply (`infra.yml`), and manifest checks (`manifests.yml`). Workflows
 authenticate to Azure with OIDC federated to Entra ID, never stored secrets.
 
+The longer steps in `app.yml` and `infra.yml` call Bash scripts in [`scripts/ci`](../../scripts/ci)
+by relative path, so each workflow reads as a list of steps. A script is named for the workflow
+that calls it, `app-*.sh` or `infra-*.sh`, and its header says which variables it reads and what it
+writes. A change to a workflow's scripts counts as a change to the workflow. `shellcheck.yml` runs a
+pinned shellcheck over `scripts/` and `.github/scripts` when a pull request or a push to main changes
+one. It has a paths filter, so it isn't a required check.
+
 `app.yml` finds which `app/services` folders a pull request or a push to main changed. Each one
 gets gofmt, go vet and go test, a docker build tagged with the last commit that touched the folder,
 and a Trivy scan. The full report goes to code scanning under `trivy-<service>`. A fixable HIGH or
@@ -53,9 +60,9 @@ run's `bump` job within a day, or start a manual run on main. Close the other pu
 the new one covers every overlay it touches. Two that set the same tag merge cleanly, so the job
 doesn't flag them.
 
-A change to `app.yml`, or a manual run, builds every service. The workflow runs on every pull
-request with no paths filter, so its `app-gate` job reports on each one and is a required
-check. Trivy is a release binary pinned by version and SHA256 in the workflow.
+A change to `app.yml` or its scripts, or a manual run, builds every service. The workflow runs on
+every pull request with no paths filter, so its `app-gate` job reports on each one and is a
+required check. Trivy is a release binary pinned by version and SHA256 in the workflow.
 
 Each push to main diffs only its own commits, so the next push doesn't rebuild a service whose main
 run failed, for example on a Trivy DB rate limit. To recover, use "Re-run failed jobs", or a manual
@@ -106,9 +113,10 @@ reviewed plan. Both jobs let the runner's IP through the Key Vault firewall and 
 end. They stop first if `KEY_VAULT_ALLOWED_IP_RANGES` is empty or differs from the vault's rules.
 They also stop on any change to `module.github_oidc` or the identity group, which CI can't write.
 Apply those by hand. CI never applies `platform`. Both jobs stop if main has changed
-`infra/persistent`, a module it calls, `infra/.tflint.hcl` or `infra.yml` since the run's commit,
-other than Markdown, so a re-run never applies old code. A merge that changes only another root,
-such as `platform`, doesn't plan `persistent` and doesn't stop a run already waiting either.
+`infra/persistent`, a module it calls, `infra/.tflint.hcl`, `infra.yml` or its scripts since the
+run's commit, other than Markdown, so a re-run never applies old code. A merge that changes only
+another root, such as `platform`, doesn't plan `persistent` and doesn't stop a run already waiting
+either.
 
 Only one review or apply runs at a time. GitHub keeps one running and one pending job, so a later
 run waits and a third replaces the pending one, which shows as cancelled. A job waiting for
@@ -116,16 +124,16 @@ approval holds its place, so an apply left unapproved holds the queue until it i
 rejected or times out. To recover from either case, start a manual run on main.
 
 The workflow runs on every pull request with no paths filter, so the `infra-gate` job reports on
-each one and is a required check. On a push to main it runs when `infra` or `infra.yml` changes, but
-not when the only `infra` files changed are Markdown and `infra.yml` is unchanged. Markdown never
-marks a root as changed either, and the jobs' check against main ignores it. So a README change
-never waits for approval, holds the apply queue or stops a run already waiting. Every value comes
-from a repository secret, so the public log masks it. The plan, review and apply jobs send their
-tofu output and the firewall steps' az output through the same filter as the comment. It masks
-GUIDs, long base64 and hex IDs, and IPv4 addresses. The check job's fmt and validate output isn't
-filtered, since it only echoes committed code. Errors from azure/login itself, with their trace and
-correlation IDs, can't be filtered. The plan file never leaves the runner, so the raw plan is only
-available by running it locally.
+each one and is a required check. On a push to main it runs when `infra`, `infra.yml` or its scripts
+change, but not when the only `infra` files changed are Markdown and `infra.yml` and its scripts are
+unchanged. Markdown never marks a root as changed either, and the jobs' check against main ignores
+it. So a README change never waits for approval, holds the apply queue or stops a run already
+waiting. Every value comes from a repository secret, so the public log masks it. The plan, review
+and apply jobs send their tofu output and the firewall steps' az output through the same filter as
+the comment. It masks GUIDs, long base64 and hex IDs, and IPv4 addresses. The check job's fmt and
+validate output isn't filtered, since it only echoes committed code. Errors from azure/login itself,
+with their trace and correlation IDs, can't be filtered. The plan file never leaves the runner, so
+the raw plan is only available by running it locally.
 
 OpenTofu comes from setup-opentofu. tflint and its ruleset are release binaries. All are pinned by
 version and SHA256.

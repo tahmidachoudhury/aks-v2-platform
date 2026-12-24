@@ -309,6 +309,7 @@ Keep work in the folder it belongs to, since pipelines trigger on these paths.
 | [`k8s/`](k8s/) | Kubernetes manifests, one folder per service plus shared platform pieces |
 | [`argocd/`](argocd/) | Argo CD Applications that sync `k8s/` into the cluster |
 | [`.github/workflows/`](.github/workflows/) | GitHub Actions: image builds, OpenTofu, manifest checks |
+| [`scripts/ci/`](scripts/ci/) | Bash scripts the longer workflow steps call, named for their workflow |
 | [`docs/`](docs/) | Brief, service catalogue, diagrams, [drill evidence](docs/drills.md) |
 
 ## Naming

@@ -216,7 +216,7 @@ Each service is its own Application, so a rollback touches none of the other eig
    kubectl --context aks-v2-platform -n apps rollout status statefulset/scheduler --timeout=5m
    ```
 
-5. If the bad release came from a source change, revert or fix that too. The tag revert only moves the overlay, and main still holds the bad code. `app.yml` builds the service from main on the next change to `app/services/<service>`, and the bump deploys that build, so the fault ships again. A manual run of `app.yml` on main, or a change to `app.yml`, rebuilds every service from main and pins the bad tag again the same way. Merge the source revert or fix before any other change to that service's folder:
+5. If the bad release came from a source change, revert or fix that too. The tag revert only moves the overlay, and main still holds the bad code. `app.yml` builds the service from main on the next change to `app/services/<service>`, and the bump deploys that build, so the fault ships again. A manual run of `app.yml` on main, or a change to `app.yml` or its scripts, rebuilds every service from main and pins the bad tag again the same way. Merge the source revert or fix before any other change to that service's folder:
 
    ```bash
    git log --oneline -3 -- app/services/<service>
