@@ -20,6 +20,8 @@
 # not filtered: it only echoes committed code. azure/login's own errors, with
 # their trace and correlation IDs, can't be filtered. The plan file never
 # leaves the runner, so the raw plan is only available by running it locally.
+#
+# The long steps call scripts in scripts/ci, named infra-*.sh.
 name: infra
 
 on:
@@ -33,6 +35,7 @@ on:
       - "infra/**"
       - "!infra/**/*.md"
       - ".github/workflows/infra.yml"
+      - "scripts/ci/infra-*.sh"
   workflow_dispatch:
 
 permissions:
@@ -67,15 +70,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The commit range is worked out as in app.yml: a pull request diffs its
-      # head against the merge base, a push diffs before..after, and with no
-      # range to trust every root counts as changed. A root changes when a file
-      # changes in its folder or in a module it calls, read from the
-      # source = "../modules/<name>" lines in its .tf files. Markdown under
-      # infra never counts, as in the push paths and the head check, so a
-      # README beside a change to another root doesn't plan its own root. A
-      # change to this file or to infra/.tflint.hcl changes every root, and so
-      # does a manual run.
+      # The script's header says how it picks the commit range and maps each
+      # root to its folder and modules.
       - name: List the roots that changed
         id: diff
         env:
@@ -84,56 +80,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          all=$(for dir in infra/*/; do
-            name=$(basename "$dir")
-            if [ "$name" != modules ]; then printf '%s\n' "$name"; fi
-          done)
-          range=
-          case "$EVENT" in
-            pull_request)
-              range="$BASE_SHA...$HEAD_SHA" ;;
-            push)
-              if [[ ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-                range="$BEFORE..$AFTER"
-              fi ;;
-          esac
-
-          if [ -z "$range" ]; then
-            echo "No commit range for this $EVENT, so every root counts as changed."
-            changed=$all
-          else
-            files=$(git -c core.quotePath=false diff --name-only --no-renames "$range" | { grep -v '^infra/.*\.md$' || true; })
-            if grep -qxF -e .github/workflows/infra.yml -e infra/.tflint.hcl <<<"$files"; then
-              echo "infra.yml or infra/.tflint.hcl changed in $range, so every root counts as changed."
-              changed=$all
-            else
-              changed=$(while IFS= read -r root; do
-                prefixes=$(printf 'infra/%s/\n' "$root"
-                  grep -ho 'source *= *"\.\./modules/[^"/]*' "infra/$root"/*.tf \
-                    | sed 's|.*"\.\./|infra/|; s|$|/|' || true)
-                while IFS= read -r prefix; do
-                  if awk -v p="$prefix" 'index($0, p) == 1 { found = 1 } END { exit !found }' <<<"$files"; then
-                    printf '%s\n' "$root"
-                    break
-                  fi
-                done <<<"$prefixes"
-              done <<<"$all")
-            fi
-          fi
-
-          roots=$(while IFS= read -r root; do
-            if [ -n "$root" ]; then printf '%s\n' "$root"; fi
-          done <<<"$changed" | jq -Rnc '[inputs]')
-          plans=$(jq -c 'map(select(. == "persistent" or . == "platform"))' <<<"$roots")
-          echo "Roots changed: $roots"
-          {
-            echo "roots=$roots"
-            echo "plans=$plans"
-            echo "persistent=$(jq 'index("persistent") != null' <<<"$roots")"
-            echo "any=$(jq 'length > 0' <<<"$roots")"
-          } >> "$GITHUB_OUTPUT"
+        run: ./scripts/ci/infra-list-changed-roots.sh
 
   check:
     name: check (${{ matrix.root }})
@@ -308,68 +255,12 @@ jobs:
       - &summarise
         name: Summarise the plan
         id: summary
-        run: |
-          tofu -chdir="infra/$ROOT" show -json "$RUNNER_TEMP/plan.tfplan" 2> >(sed -E "$LOG_FILTER" >&2) \
-            > "$RUNNER_TEMP/plan.json"
-
-          # One line per resource that changes, sorted: its action, then its
-          # address. The main jobs compare these lines by their hash.
-          jq -r '.resource_changes[]? | select(.change.actions != ["no-op"])
-            | "\(.change.actions | if length > 1 then "replace" else .[0] end) \(.address)"' \
-            "$RUNNER_TEMP/plan.json" | LC_ALL=C sort > "$RUNNER_TEMP/changes.txt"
-          echo "digest=$(sha256sum "$RUNNER_TEMP/changes.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          counts=$(jq -r '[.resource_changes[]?.change.actions]
-            | "\(map(select(index("create"))) | length) to add, \(map(select(. == ["update"])) | length) to change, \(map(select(index("delete"))) | length) to destroy"' \
-            "$RUNNER_TEMP/plan.json")
-
-          # CI has no write role on its own identities or their group, so a
-          # change there has to be applied by hand.
-          awk '$1 != "read" && ($2 ~ /^module\.github_oidc\./ || $2 == "azurerm_resource_group.identity")' \
-            "$RUNNER_TEMP/changes.txt" > "$RUNNER_TEMP/forbidden.txt"
-
-          # The table goes through LOG_FILTER and the secret names are replaced.
-          # Everything else in the summary is fixed text.
-          export MASK_VALUES
-          MASK_VALUES=$(printf '%s\n' "$TF_VAR_acr_name" "$TF_VAR_key_vault_name" \
-            "$TF_VAR_state_storage_account_name" "$TF_VAR_servicebus_namespace_name")
-          mask() {
-            sed -E "$LOG_FILTER" | perl -pe '
-              BEGIN { @values = grep { length } split /\n/, $ENV{MASK_VALUES} }
-              for my $v (@values) { s/\Q$v\E/***/g }'
-          }
-
-          {
-            echo "<!-- infra-plan:$ROOT -->"
-            echo "#### plan ($ROOT)"
-            echo
-            if [ -s "$RUNNER_TEMP/changes.txt" ]; then
-              echo "Plan: $counts, on commit \`${SHA:0:12}\`."
-              echo
-              echo "| Action | Address |"
-              echo "| --- | --- |"
-              mask < "$RUNNER_TEMP/changes.txt" | while read -r action address; do
-                echo "| $action | \`$address\` |"
-              done
-            else
-              echo "No changes, on commit \`${SHA:0:12}\`."
-            fi
-            if [ -s "$RUNNER_TEMP/forbidden.txt" ]; then
-              echo
-              echo "**This touches module.github_oidc or the identity group, which CI can't"
-              echo "write. Apply persistent by hand before this reaches main.**"
-            fi
-            echo
-            echo "Addresses, actions and counts only, with IDs, IP addresses and names masked."
-            echo "The full plan is in the [run log]($RUN_URL)."
-          } > "$RUNNER_TEMP/summary.md"
-          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
-          echo "forbidden=$([ -s "$RUNNER_TEMP/forbidden.txt" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        run: ./scripts/ci/infra-summarise-plan.sh
         env:
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-      # One comment per root, edited in place on each push. A failed plan
-      # replaces it with a note, so an old plan never stands for new code.
+      # One comment per root, edited in place. See the script's header.
       - name: Post the plan comment
         if: ${{ !cancelled() }}
         env:
@@ -379,21 +270,7 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SUMMARY_OUTCOME: ${{ steps.summary.outcome }}
-        run: |
-          body="$RUNNER_TEMP/summary.md"
-          if [ "$SUMMARY_OUTCOME" != success ]; then
-            body="$RUNNER_TEMP/failed.md"
-            printf '<!-- infra-plan:%s -->\n#### plan (%s)\n\nThe plan failed on commit `%s`. See the [run log](%s).\n' \
-              "$ROOT" "$ROOT" "${SHA:0:12}" "$RUN_URL" > "$body"
-          fi
-          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"<!-- infra-plan:$ROOT -->\"))) | .id" \
-            | head -n 1)
-          if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$body" --silent
-          else
-            gh api "repos/$REPO/issues/$PR/comments" -F "body=@$body" --silent
-          fi
+        run: ./scripts/ci/infra-post-plan-comment.sh
 
   # Main only, and persistent only. The first infra approval starts this job:
   # it refreshes in full as id-gh-infra and puts the plan on the job page.
@@ -432,15 +309,15 @@ jobs:
 
       # A re-run of an old run, or of only its apply, would apply old infra
       # code over newer state. So the job stops if main has changed the root's
-      # folder, a module it calls, infra/.tflint.hcl or this workflow since the
-      # run's commit, the same files that mark a root as changed in the
-      # changes job. A merge that leaves those alone, such as one to platform
-      # only, doesn't plan this root, so stopping here would leave nothing to
-      # apply its code. Markdown under infra doesn't count for the same
-      # reason: a README-only merge starts no run. The modules are read from
-      # this commit's .tf files. A merge that calls another module changes
-      # those files, which stops the job anyway. Comparing trees needs only
-      # the tip of main, not history.
+      # folder, a module it calls, infra/.tflint.hcl, this workflow or its
+      # scripts since the run's commit, the same files that mark a root as
+      # changed in the changes job. A merge that leaves those alone, such as
+      # one to platform only, doesn't plan this root, so stopping here would
+      # leave nothing to apply its code. Markdown under infra doesn't count for
+      # the same reason: a README-only merge starts no run. The modules are
+      # read from this commit's .tf files. A merge that calls another module
+      # changes those files, which stops the job anyway. Comparing trees needs
+      # only the tip of main, not history.
       - &head-check
         name: Check main has the same code for this root as this commit
         run: |
@@ -454,11 +331,11 @@ jobs:
           fi
           mapfile -t modules < <(grep -ho 'source *= *"\.\./modules/[^"/]*' "infra/$ROOT"/*.tf \
             | sed 's|.*"\.\./|infra/|' | sort -u)
-          paths=("infra/$ROOT" "${modules[@]}" infra/.tflint.hcl .github/workflows/infra.yml)
+          paths=("infra/$ROOT" "${modules[@]}" infra/.tflint.hcl .github/workflows/infra.yml ':(glob)scripts/ci/infra-*.sh')
           if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- "${paths[@]}" ':(exclude,glob)infra/**/*.md'; then
-            echo "main has changed infra/$ROOT, a module it calls, infra/.tflint.hcl or infra.yml"
-            echo "since this commit (Markdown aside), so this run would apply old code. Start a"
-            echo "manual run of this workflow on main to review and apply it."
+            echo "main has changed infra/$ROOT, a module it calls, infra/.tflint.hcl, infra.yml"
+            echo "or its scripts since this commit (Markdown aside), so this run would apply old"
+            echo "code. Start a manual run of this workflow on main to review and apply it."
             exit 1
           fi
           echo "main has the same code for $ROOT as this commit: ${paths[*]}"

@@ -1,0 +1,71 @@
+# Runs shellcheck over the scripts the workflows call: scripts/ (#322) and
+# .github/scripts. It needs no Azure identity. Unlike the other workflows, it
+# has a pull_request paths filter, so it runs only when a script or this file
+# changes. A check that doesn't run would block a merge if the ruleset
+# required it, so it isn't a required check: a red run shows on the pull
+# request, and it is for the reviewer to hold the merge.
+name: shellcheck
+
+on:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - ".github/scripts/**"
+      - ".github/workflows/shellcheck.yml"
+  push:
+    branches: [main]
+    paths:
+      - "scripts/**"
+      - ".github/scripts/**"
+      - ".github/workflows/shellcheck.yml"
+
+permissions:
+  contents: read
+
+# A newer commit on a pull request cancels the older run. Each push to main
+# gets a group of its own, keyed by the commit, so no run on main is ever
+# cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Without shell: bash, run steps get bash -e with no pipefail, so a failing
+# command piped into another would pass.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # A release binary, as for Trivy (D8), not the runner image's shellcheck,
+      # whose version moves with the image. ShellCheck publishes no checksum
+      # file, so the SHA256 is the digest GitHub shows for the release asset.
+      # Bump the version and its checksum together.
+      SHELLCHECK_VERSION: v0.11.0
+      SHELLCHECK_SHA256: b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -sSfL --retry 3 -o shellcheck.tar.gz "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.gz"
+          echo "$SHELLCHECK_SHA256  shellcheck.tar.gz" | sha256sum -c -
+          mkdir bin
+          tar xzf shellcheck.tar.gz -C bin --strip-components 1 "shellcheck-${SHELLCHECK_VERSION}/shellcheck"
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+          bin/shellcheck --version
+
+      # Every tracked .sh file under both folders, so a new script is checked
+      # without a change here.
+      - name: shellcheck
+        run: |
+          mapfile -t scripts < <(git ls-files -- 'scripts/*.sh' '.github/scripts/*.sh')
+          echo "Checking ${#scripts[@]} scripts."
+          shellcheck "${scripts[@]}"
