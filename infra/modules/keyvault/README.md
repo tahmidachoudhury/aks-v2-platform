@@ -61,7 +61,11 @@ Two OpenTofu features do this. Both need OpenTofu 1.11 or later, which is why th
 - `ephemeral "random_password"` from `hashicorp/random` makes a value that exists only while a command runs. OpenTofu never writes it to state or to a plan file.
 - `value_wo` on `azurerm_key_vault_secret` is write-only. The provider sends it to Azure and stores nothing. The plan shows `value_wo = (write-only attribute)`.
 
-A new random value is made on every plan, but the provider sends it only when `value_wo_version` changes. Between those changes, plans show no diff for the secrets.
+OpenTofu makes a new random value on every plan, and on every apply that creates or rotates a secret. The provider sends the apply's value to Azure only when it creates a secret or `value_wo_version` changes. OpenTofu drops a plan's value, so plans show no diff for the secrets between bumps.
+
+The provider still reads each value from Azure on every refresh and drops it before writing state. Its debug log prints every HTTP body, and OpenTofu also treats `TF_LOG=JSON` and unknown levels as `TRACE`. So never set `TF_LOG` or `TF_LOG_PROVIDER` for any command in `persistent`, or the log could hold all six values. This comes from reading the provider and OpenTofu source, not from a run.
+
+Why this pattern, the alternatives, and what was proven: [Generated secrets](../../../docs/architecture-decisions.md#generated-secrets).
 
 To read a value, use the vault, not OpenTofu:
 

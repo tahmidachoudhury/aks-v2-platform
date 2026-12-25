@@ -1,6 +1,6 @@
 # Architecture Decisions
 
-**TL;DR:** All six P0 decisions are settled. We use Service Bus Standard, Kustomize plus Helm, in-cluster Postgres, HPA with KEDA, New Relic and External Secrets Operator. Infrastructure is written in OpenTofu, not Terraform. Cluster egress uses the load balancer's outbound rules, not a NAT Gateway. The container registry is ACR Basic, and disks use platform-managed keys. Key Vault and state storage get private endpoints. The vault is firewalled to the operators' IPs, and state stays public behind Entra ID. TLS certificates come from Let's Encrypt through cert-manager's HTTP-01 solver, so cert-manager needs no Azure identity. An hourly CronJob snapshots the Postgres disk, and the snapshots last only until the evening destroy.
+**TL;DR:** All six P0 decisions are settled. We use Service Bus Standard, Kustomize plus Helm, in-cluster Postgres, HPA with KEDA, New Relic and External Secrets Operator. Infrastructure is written in OpenTofu, not Terraform. Cluster egress uses the load balancer's outbound rules, not a NAT Gateway. The container registry is ACR Basic, and disks use platform-managed keys. Key Vault and state storage get private endpoints. The vault is firewalled to the operators' IPs, and state stays public behind Entra ID. TLS certificates come from Let's Encrypt through cert-manager's HTTP-01 solver, so cert-manager needs no Azure identity. An hourly CronJob snapshots the Postgres disk, and the snapshots last only until the evening destroy. Generated secrets reach Key Vault through write-only attributes, and an offline test found none in state.
 
 Prices are rough monthly figures in US dollars (USD) for the UK South region. They come from the [Azure Retail Prices API](https://prices.azure.com/api/retail/prices) and the vendor pricing pages. A month is 730 hours.
 
@@ -22,6 +22,7 @@ Prices are rough monthly figures in US dollars (USD) for the UK South region. Th
 | [TLS certificates](#tls-certificates) | cert-manager with Let's Encrypt, HTTP-01 through Traefik, no Azure identity | Accepted | [#51](https://github.com/tahmidachoudhury/aks-v2-platform/issues/51) |
 | [Volume snapshots](#volume-snapshots) | Hourly CronJob, newest six kept, snapshots last the day | Accepted | [#61](https://github.com/tahmidachoudhury/aks-v2-platform/issues/61) |
 | [Database migrations](#database-migrations) | golang-migrate in a Job, an Argo CD hook in its own Application from P7, expand/contract, forward only | Accepted | [#58](https://github.com/tahmidachoudhury/aks-v2-platform/issues/58) |
+| [Generated secrets](#generated-secrets) | Ephemeral `random_password` into the write-only `value_wo`, nothing in state to read back | Accepted | [#323](https://github.com/tahmidachoudhury/aks-v2-platform/issues/323) |
 
 ## Event bus
 
@@ -497,3 +498,45 @@ Every migration must work with the release that is running and with the one befo
 Checked on 20 November 2026. Sources: [golang-migrate Postgres driver](https://github.com/golang-migrate/migrate/tree/master/database/postgres), [golang-migrate FAQ](https://github.com/golang-migrate/migrate/blob/master/FAQ.md), [ArgoCD resource hooks](https://argo-cd.readthedocs.io/en/stable/user-guide/resource_hooks/), [Postgres `ALTER TABLE`](https://www.postgresql.org/docs/16/sql-altertable.html), [Postgres `lock_timeout`](https://www.postgresql.org/docs/16/runtime-config-client.html). The lock, the lock timeout, dirty versions, the baseline and the `app` ownership were tested against `postgres:16`. See the [migrations README](../k8s/migrations/README.md#validation).
 
 Tickets: [#58](https://github.com/tahmidachoudhury/aks-v2-platform/issues/58), [#59](https://github.com/tahmidachoudhury/aks-v2-platform/issues/59)
+
+## Generated secrets
+
+**TL;DR:** Keep generating the six secrets with an ephemeral `random_password` written through the write-only `value_wo`. An offline test found no value in the JSON plans or state it produced, while a plain `random_password` showed up in both. Nobody has checked the live state yet.
+
+**Status:** Accepted
+
+**Context:** The `persistent` root generates six secrets into Key Vault, among them the admin and Redis passwords ([keyvault](../infra/modules/keyvault/README.md#secrets)). A review read `ephemeral "random_password"` as a password kept in state. Anyone who can read the state blob or run `tofu` can read a value in state, and every old state version keeps it. The vault outlives the evening destroy, so the values must too, and they have to exist before the cluster does.
+
+**Decision:** Keep the current pattern: an ephemeral `random_password` for each secret, sent to Key Vault through `value_wo`, with `value_wo_version` to rotate. How it works, how to rotate and how to read a value are in the [keyvault README](../infra/modules/keyvault/README.md#how-the-values-stay-out-of-state) and [Secrets management](secrets.md). State holds no copy, so no root reads a value back from it. Apps read the values through ESO and people through `az keyvault secret show`. If another root ever needs a value, it should read it with the `ephemeral "azurerm_key_vault_secret"` resource, which azurerm 5.15.0 has. The data source would store the value in that root's state.
+
+**Options compared**
+
+| Option | Value in state | Rotation | Against |
+| --- | --- | --- | --- |
+| Ephemeral `random_password` into `value_wo` (chosen) | No | Bump `value_wo_version` and apply | Needs OpenTofu 1.11 and write-only support in the provider. State keeps no copy to read back |
+| `random_password` resource into `value`, with OpenTofu state encryption | Yes, in plain text unless encryption is on | Change `keepers` and apply | Encryption adds a key to keep: lose it and the state can't be read. It hides nothing from whoever runs `tofu` |
+| Generated outside OpenTofu and set with `az`, as the New Relic key is | No | Run the command again | By hand and outside review. A secret is easy to miss, and the value passes through a shell |
+| Each app makes its own | No | In the app | Postgres starts empty every morning, so it would make new values daily. Sharing them needs vault write access for each app |
+| Key Vault rotation | No | Event Grid calls a Function App 30 days before expiry. The function makes the value and updates the consumer | A Function App, an App Service plan and a storage account to build and pay for. The function must reach Postgres and Redis in a cluster that is gone each evening. Key Vault rotates keys by itself, not secrets, and a key can't stand in for a password: its private part stays in the vault |
+| ESO Password generator with PushSecret | No | Push with `Replace`. With `IfNotExists`, deleting the vault secret doesn't rotate it. Under purge protection, ESO either recovers the old value or can't write the name for 7 days | Every invocation makes a new value, so each morning's cluster makes new ones. `IfNotExists` keeps the first. Any PushSecret needs a role that can write to the vault, such as Key Vault Secrets Officer. ESO's identity holds only Secrets User today |
+
+Checked on 24 December 2026 against OpenTofu 1.13.9, azurerm 5.15.0 and random 3.9.1. Sources: [OpenTofu write-only attributes](https://opentofu.org/docs/language/ephemerality/write-only-attributes/), [OpenTofu ephemeral resources](https://opentofu.org/docs/language/ephemerality/ephemeral-resources/), [OpenTofu state encryption](https://opentofu.org/docs/language/state/encryption/), [random ephemeral `random_password`](https://github.com/hashicorp/terraform-provider-random/blob/v3.9.1/docs/ephemeral-resources/password.md), [azurerm `key_vault_secret` source at v5.15.0](https://github.com/hashicorp/terraform-provider-azurerm/tree/v5.15.0/internal/services/keyvault/resources/key_vault_secret), [azurerm `key_vault_secret` docs at v5.15.0](https://github.com/hashicorp/terraform-provider-azurerm/blob/v5.15.0/website/docs/r/key_vault_secret.html.markdown), [ephemeral `azurerm_key_vault_secret` docs](https://github.com/hashicorp/terraform-provider-azurerm/blob/v5.15.0/website/docs/ephemeral-resources/key_vault_secret.html.markdown), [Key Vault autorotation](https://learn.microsoft.com/en-us/azure/key-vault/general/autorotation), [Key Vault secret rotation tutorial](https://learn.microsoft.com/en-us/azure/key-vault/secrets/tutorial-rotation), [ESO generators](https://external-secrets.io/latest/guides/generator/), [ESO PushSecret](https://external-secrets.io/latest/api/pushsecret/), [ESO Azure Key Vault provider](https://external-secrets.io/latest/provider/azure-key-vault/).
+
+**What was proven**
+
+- Offline, with `tofu test` on the real module, azurerm mocked and the real random provider. No generated value appears in the JSON plans for a create, a no-change run and a rotation. None appears in the JSON state or in the state file the test wrote. A copy of the module feeds a plain `random_password` into `value`. It shows the value in the no-change and rotation plans, the JSON state and the state file. So the search finds a value when one is there. A second run mocked random too, so the harness knew the value in advance, and found it nowhere either.
+- What that shows: OpenTofu never stores the ephemeral resource's own value. It also refuses an ephemeral value in `value`, or in an output not marked ephemeral. The mock returns null for every write-only attribute, so the test can't show what the real provider returns for `value_wo`. That rests on the source reading below.
+- From the azurerm source, not run against Azure: the provider's Read gets each value from Azure on every refresh. It then sets `value` to null whenever `value_wo_version` is set. Update sends `value_wo` only when the version changes. The provider SDK nulls write-only attributes in every response, and OpenTofu rejects one that comes back with a value.
+- Not done: the real provider against Azure, a saved plan file from `tofu plan -out`, and the `tofu state pull` check on the live state that #323 asks for.
+
+**Consequences / trade-offs**
+
+- A rotation is a commit and an approved apply, and each one is a hard cut ([Rotate a secret](../infra/modules/keyvault/README.md#rotate-a-secret)).
+- No value can be recovered from state or a state backup. The vault's versions and soft delete are the only history.
+- The azurerm docs page for the resource still says the provider stores every argument in state in plain text. That note predates `value_wo` and doesn't apply to it.
+- From the source, not run: the provider logs HTTP bodies at debug level, and OpenTofu treats `TF_LOG=JSON` or an unknown level as `TRACE`. A log setting on a `persistent` command can print the values, so the module README says never to set one.
+- From the source, not run: importing an existing secret would put its value in state, because Read clears `value` only once `value_wo_version` is in state. The next apply then writes a new value. Let the module create secrets instead.
+- No root has another secret input. There is no other `random_password` and no `data "azurerm_key_vault_secret"`. No secret sets `value =`, and no output exposes one.
+- Some resource types store whatever keys Azure returns, in attributes the schema marks sensitive. They are the container registry, the Log Analytics workspace, the Service Bus namespace, the state storage account and the AKS kube config. `platform` and `argocd` also read the registry, and `argocd` the namespace and the cluster, through data sources. Local auth or the admin account is off on each, so those keys may be empty or unusable. Nobody has checked that against live state. It is a possible follow-up.
+
+Ticket: [#323](https://github.com/tahmidachoudhury/aks-v2-platform/issues/323)
